@@ -2,8 +2,11 @@ namespace adb.client
 
 /// State for one logical channel on a single direct ADB connection.
 priv struct Channel {
+    id: u32 = 0
+    accepted: bool = true
     remote: u32 = 0
     awaiting: bool = false
+    pending_ack: bool = false
     closed: bool = false
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -14,20 +17,39 @@ priv struct Incoming { id: u32, destination: str }
 /// A client can open multiple services and interleave their sends and receives.
 pub linear struct Multiplexer {
     priv fd: std.os.Fd
+    priv bridged: bool
     priv max_payload: u64
     priv channels: Vec<Channel> = []
+    priv next_id: u64 = 1
+    priv collect_all: bool = false
     priv reverse_targets: Set<str> = Set.new()
     priv incoming: Vec<Incoming> = []
 }
 
 pub fn DirectDevice.multiplex(d: DirectDevice) -> Multiplexer needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
-    let Connected { fd, max_payload, features: _ } = handshake(d)?
-    Multiplexer { fd: move fd, max_payload }
+    let Connected { fd, bridged, max_payload, features: _ } = handshake(d)?
+    Multiplexer { fd: move fd, bridged, max_payload }
 }
 
-priv fn Multiplexer.index(m: Multiplexer, id: u32) -> u64 fails { Error } {
-    if id == 0 || id.to_u64() > m.channels.len() { fail .Invalid { message: "invalid ADB channel id" } }
-    id.to_u64() - 1
+priv fn channel_index(m: Multiplexer, id: u32) -> u64 fails { Error } {
+    for at in 0..m.channels.len() {
+        if id != 0 && m.channels[at].id == id { return at }
+    }
+    fail .Invalid { message: "invalid ADB channel id" }
+}
+
+priv fn Multiplexer.allocate(mut m: Multiplexer, remote: u32, accepted: bool) -> u32 fails { Error } {
+    if m.next_id > 4294967295 { fail .Invalid { message: "ADB channel capacity exhausted" } }
+    let id = m.next_id.to_u32()
+    m.next_id += 1
+    for at in 0..m.channels.len() {
+        if m.channels[at].id == 0 {
+            m.channels[at] = Channel { id, remote, accepted }
+            return id
+        }
+    }
+    m.channels.push(Channel { id, remote, accepted })
+    id
 }
 
 /// Dispatch one wire message, preserving data for channels other than the one being read.
@@ -36,31 +58,45 @@ pub fn Multiplexer.dispatch(mut m: Multiplexer) needs { std.sys.Net } fails { Er
     let header = message.header
     if header.command == OPEN {
         let destination = std.text.from_utf8_lossy(message.payload).replace("\0", "")
-        if !m.reverse_targets.contains(destination) || header.arg0 == 0 || m.channels.len() >= 4294967295 {
+        if !m.reverse_targets.contains(destination) || header.arg0 == 0 || m.next_id > 4294967295 {
             send_message(m.fd, CLSE, 0, header.arg0, b"")?
             return
         }
-        m.channels.push(Channel { remote: header.arg0 })
-        m.incoming.push(Incoming { id: m.channels.len().to_u32(), destination })
+        let id = m.allocate(header.arg0, false)?
+        m.incoming.push(Incoming { id, destination })
         return
     }
-    let at = m.index(header.arg1)?
+    if header.command == CLSE && header.arg1 == 0 {
+        for at in 0..m.channels.len() {
+            if !m.channels[at].accepted && m.channels[at].remote == header.arg0 { m.channels[at].closed = true; return }
+        }
+    }
+    let active: Option<u64> = try channel_index(m, header.arg1)
+    let .Some(at) = active else {
+        // CLSE acknowledgements are optional. IDs are never reused, so packets
+        // crossing a locally initiated close cannot belong to a newer channel.
+        if header.arg1 != 0 && header.arg1.to_u64() < m.next_id && (header.command == CLSE || header.command == WRTE || header.command == OKAY) { return }
+        fail .Protocol { message: "message belongs to an unknown ADB channel" }
+    }
     if m.channels[at].remote == 0 && header.command == OKAY {
         if header.arg0 == 0 { fail .Protocol { message: "invalid remote channel id" } }
         m.channels[at].remote = header.arg0
         m.channels[at].awaiting = false
         return
     }
-    if m.channels[at].remote != 0 && header.arg0 != m.channels[at].remote {
+    if m.channels[at].remote != 0 && header.arg0 != m.channels[at].remote && !(header.command == CLSE && header.arg0 == 0) {
         fail .Protocol { message: "message remote channel does not match" }
     }
     match header.command {
         OKAY => m.channels[at].awaiting = false
         WRTE => {
-            if m.channels[at].closed || m.channels[at].remote == 0 { fail .Protocol { message: "write to closed ADB channel" } }
-            if m.channels[at].pending.len() + message.payload.len() > 16 * MAX_MESSAGE { fail .Protocol { message: "channel input queue exceeded limit" } }
+            if m.channels[at].closed || !m.channels[at].accepted || m.channels[at].remote == 0 { fail .Protocol { message: "write to closed ADB channel" } }
+            if m.channels[at].pending_ack { fail .Protocol { message: "ADB peer sent a write before its acknowledgement" } }
             m.channels[at].pending.push_bytes(message.payload)
-            send_message(m.fd, OKAY, header.arg1, header.arg0, b"")?
+            // The peer may send one more packet of up to MAX_MESSAGE after an ACK.
+            // Withhold acknowledgement while a slow consumer fills the bounded queue.
+            if !m.collect_all && m.channels[at].pending.len() > 15 * MAX_MESSAGE { m.channels[at].pending_ack = true }
+            else { send_message(m.fd, OKAY, header.arg1, header.arg0, b"")? }
         }
         CLSE => {
             if !m.channels[at].closed {
@@ -74,22 +110,24 @@ pub fn Multiplexer.dispatch(mut m: Multiplexer) needs { std.sys.Net } fails { Er
 }
 
 pub fn Multiplexer.open(mut m: Multiplexer, service_name: str) -> u32 needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    if m.channels.len() >= 4294967295 { fail .Invalid { message: "ADB channel capacity exhausted" } }
+    if m.next_id > 4294967295 { fail .Invalid { message: "ADB channel capacity exhausted" } }
     let name = std.bytes.Bytes.new()
     name.push_str(service_name)
     name.push_byte(0)
     if name.len() > m.max_payload { fail .Invalid { message: "ADB service name too long" } }
-    m.channels.push(Channel {})
-    let id = m.channels.len().to_u32()
-    let at = m.index(id)?
+    let id = m.allocate(0, true)?
+    let at = channel_index(m, id)?
     send_message(m.fd, OPEN, id, 0, name)?
     while m.channels[at].remote == 0 && !m.channels[at].closed { m.dispatch()? }
-    if m.channels[at].closed { fail .Remote { message: "adbd did not open service $service_name" } }
+    if m.channels[at].closed {
+        m.channels[at] = Channel {}
+        fail .Remote { message: "adbd did not open service $service_name" }
+    }
     id
 }
 
 pub fn Multiplexer.send(mut m: Multiplexer, id: u32, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let at = m.index(id)?
+    let at = channel_index(m, id)?
     let position: u64 = 0
     while position < data.len() {
         if m.channels[at].closed { fail .Protocol { message: "ADB channel is closed" } }
@@ -102,45 +140,63 @@ pub fn Multiplexer.send(mut m: Multiplexer, id: u32, data: [u8]) needs { std.sys
     }
 }
 
+priv fn consume_channel(mut m: Multiplexer, at: u64, n: u64) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    m.channels[at].pending.consume(n)
+    if m.channels[at].pending_ack && !m.channels[at].closed && m.channels[at].pending.len() <= 15 * MAX_MESSAGE {
+        send_message(m.fd, OKAY, m.channels[at].id, m.channels[at].remote, b"")?
+        m.channels[at].pending_ack = false
+    }
+}
+
 pub fn Multiplexer.recv(mut m: Multiplexer, id: u32, mut output: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if max == 0 { return 0 }
-    let at = m.index(id)?
+    let at = channel_index(m, id)?
     while m.channels[at].pending.is_empty() && !m.channels[at].closed { m.dispatch()? }
     let n = std.num.min(max, m.channels[at].pending.len())
     output.push_bytes(m.channels[at].pending.view_of()[0..n])
-    m.channels[at].pending.consume(n)
+    consume_channel(mut m, at, n)?
     n
 }
 
 pub fn Multiplexer.close_channel(mut m: Multiplexer, id: u32) needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let at = m.index(id)?
-    if !m.channels[at].closed {
-        m.channels[at].closed = true
-        send_message(m.fd, CLSE, id, m.channels[at].remote, b"")?
+    let active: Option<u64> = try channel_index(m, id)
+    let .Some(at) = active else {
+        if id != 0 && id.to_u64() < m.next_id { return }
+        fail .Invalid { message: "invalid ADB channel id" }
     }
+    let closed = m.channels[at].closed
+    let remote = m.channels[at].remote
+    let local = if m.channels[at].accepted { id } else { 0 }
+    m.channels[at] = Channel {}
+    if !closed { send_message(m.fd, CLSE, local, remote, b"")? }
 }
 
 pub fn Multiplexer.close(move m: Multiplexer) needs { std.sys.Net } {
-    let Multiplexer { fd, max_payload: _, channels, reverse_targets: _, incoming: _ } = move m
+    let Multiplexer { fd, bridged, max_payload: _, channels, next_id: _, collect_all: _, reverse_targets: _, incoming: _ } = move m
     for i in 0..channels.len() {
         if !channels[i].closed && channels[i].remote != 0 {
-            let _: Option<()> = try send_message(fd, CLSE, (i + 1).to_u32(), channels[i].remote, b"")
+            let _: Option<()> = try send_message(fd, CLSE, if channels[i].accepted { channels[i].id } else { 0 }, channels[i].remote, b"")
         }
     }
-    std.sys.Net.close_quiet(move fd)
+    close_transport(move fd, bridged)
 }
 
 /// Start all commands on one device before draining their results, preserving input order.
 pub fn DirectDevice.shell_many(d: DirectDevice, commands: Vec<str>) -> Vec<std.bytes.Bytes> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
     let m = d.multiplex()?
     defer m.close()
+    // These channels intentionally collect complete results, which can exceed the
+    // bounded queue used for ordinary interactive channels.
+    m.collect_all = true
     let ids: Vec<u32> = []
     for command in commands { ids.push(m.open("shell:$command")?) }
     let results: Vec<std.bytes.Bytes> = []
     for id in ids {
-        let bytes = std.bytes.Bytes.new()
-        while m.recv(id, mut bytes, MAX_CHUNK)? > 0 {}
+        let at = channel_index(m, id)?
+        while !m.channels[at].closed { m.dispatch()? }
+        let bytes = std.mem.replace(mut m.channels[at].pending, std.bytes.Bytes.new())
         results.push(move bytes)
+        m.close_channel(id)?
     }
     results
 }
@@ -153,7 +209,8 @@ pub fn Multiplexer.next_incoming(mut m: Multiplexer) -> (u32, str) needs { std.s
 }
 
 pub fn Multiplexer.accept_incoming(mut m: Multiplexer, id: u32) needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let at = m.index(id)?
+    let at = channel_index(m, id)?
     if m.channels[at].closed { fail .Protocol { message: "incoming ADB channel already closed" } }
     send_message(m.fd, OKAY, id, m.channels[at].remote, b"")?
+    m.channels[at].accepted = true
 }

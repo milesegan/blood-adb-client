@@ -1,3 +1,7 @@
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
+
 /* Direct wireless-debugging STLS upgrade using an installed OpenSSL library.
  * The direct ADB protocol runs in Blood over the plaintext side of a socketpair. */
 #include <stdint.h>
@@ -45,6 +49,10 @@ int32_t blood_adb_android_public_key(const uint8_t *key, size_t length, uint8_t 
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
@@ -101,10 +109,12 @@ struct tls_api {
 };
 
 static int load_tls(struct tls_api *a) {
+    // OpenSSL installs thread-local cleanup callbacks that may outlive this handle.
+    const int flags = RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE;
     const char *path = getenv("ADBC_LIBSSL_PATH");
-    if (path && *path) a->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (path && *path) a->library = dlopen(path, flags);
     const char *names[] = { "/opt/homebrew/lib/libssl.dylib", "/usr/local/lib/libssl.dylib", "libssl.so.3", "libssl.so.4", "libssl.4.dylib", "libssl.3.dylib" };
-    for (size_t i = 0; !a->library && i < sizeof(names) / sizeof(names[0]); ++i) a->library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    for (size_t i = 0; !a->library && i < sizeof(names) / sizeof(names[0]); ++i) a->library = dlopen(names[i], flags);
     if (!a->library) return -1100;
 #define LOAD(name) do { *(void **)(&a->name) = dlsym(a->library, #name); if (!a->name) goto missing; } while (0)
     LOAD(TLS_client_method); LOAD(SSL_CTX_new); LOAD(SSL_CTX_free); LOAD(SSL_CTX_use_PrivateKey_file);
@@ -205,11 +215,11 @@ struct tls_bridge {
 };
 
 static void destroy_tls(struct tls_bridge *b) {
-    if (b->local >= 0) close(b->local);
     if (b->ssl) b->api.SSL_free(b->ssl);
     if (b->context) b->api.SSL_CTX_free(b->context);
     if (b->remote >= 0) close(b->remote);
     if (b->api.library) dlclose(b->api.library);
+    if (b->local >= 0) close(b->local);
     free(b);
 }
 
@@ -225,6 +235,41 @@ static int want(struct tls_bridge *b, int result) {
     return 0;
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Detect the owner's write-half shutdown even when unread plaintext remains
+ * queued on the socket. A stalled normal transfer must remain usable. */
+static int close_monitor(int fd) {
+#ifdef __APPLE__
+    int monitor = kqueue();
+    if (monitor < 0) return -1;
+    struct kevent event;
+    EV_SET(&event, fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(monitor, &event, 1, NULL, 0, NULL) < 0) { close(monitor); return -1; }
+    return monitor;
+#else
+    return fd;
+#endif
+}
+
+static int owner_shut_down(int monitor) {
+#ifdef __APPLE__
+    struct kevent event;
+    const struct timespec zero = {0, 0};
+    return kevent(monitor, NULL, 0, &event, 1, &zero) > 0 && (event.flags & EV_EOF);
+#elif defined(POLLRDHUP)
+    struct pollfd p = { .fd = monitor, .events = POLLRDHUP };
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP));
+#else
+    uint8_t byte;
+    return recv(monitor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+#endif
+}
+
 /* One thread owns SSL state; both sides of the relay are nonblocking. */
 static void *tls_main(void *opaque) {
     struct tls_bridge *b = opaque;
@@ -233,6 +278,9 @@ static void *tls_main(void *opaque) {
     int read_want = POLLIN, write_want = POLLOUT;
     int remote_ready = POLLIN | POLLOUT;
     int local_ready = POLLIN | POLLOUT;
+    int monitor = close_monitor(b->local);
+    if (monitor < 0) { destroy_tls(b); return NULL; }
+    int64_t close_deadline = 0;
     for (;;) {
         if (out_at == out_len && (local_ready & POLLIN)) {
             ssize_t n = recv(b->local, outgoing, sizeof(outgoing), 0);
@@ -259,15 +307,30 @@ static void *tls_main(void *opaque) {
             { .fd = b->local, .events = (out_at == out_len ? POLLIN : 0) | (in_at < in_len ? POLLOUT : 0) },
             { .fd = b->remote, .events = (in_at == in_len ? read_want : 0) | (out_at < out_len ? write_want : 0) }
         };
+        // Check for owner shutdown periodically while an SSL write is stalled.
+        // Give queued close messages time to flush, but never wait indefinitely.
+        int timeout = out_at < out_len ? 100 : -1;
+        if (!close_deadline && out_at < out_len && owner_shut_down(monitor)) {
+            close_deadline = monotonic_ms() + 5000;
+        }
+        if (close_deadline) {
+            int64_t remaining = close_deadline - monotonic_ms();
+            if (remaining <= 0) break;
+            if (timeout < 0 || remaining < timeout) timeout = (int)remaining;
+        }
         if (in_at == in_len && b->api.SSL_pending(b->ssl)) { remote_ready = POLLIN; local_ready = POLLOUT; continue; }
-        int rc = poll(fds, 2, -1);
+        int rc = poll(fds, 2, timeout);
         if (rc < 0 && errno == EINTR) continue;
-        if (rc <= 0 || (fds[0].revents & (POLLERR | POLLNVAL)) || (fds[1].revents & (POLLERR | POLLNVAL))) break;
+        if (rc == 0) { local_ready = remote_ready = 0; continue; }
+        if (rc < 0 || (fds[0].revents & (POLLERR | POLLNVAL)) || (fds[1].revents & (POLLERR | POLLNVAL))) break;
         local_ready = fds[0].revents;
         remote_ready = fds[1].revents;
         if (local_ready & POLLHUP) local_ready |= POLLIN;
         if (remote_ready & POLLHUP) remote_ready |= POLLIN;
     }
+#ifdef __APPLE__
+    close(monitor);
+#endif
     destroy_tls(b);
     return NULL;
 }

@@ -9,6 +9,8 @@ test "device list and transport ids" {
     assert long[0].product == "foo"
     assert long[0].model == "bar model spaces"
     assert long[0].transport_id == .Some(58)
+    let denied = parse_devices("abc\tno permissions (user not in plugdev group); see https://developer.android.com/studio/run/device usb:2-1 transport_id:4\n")?
+    assert denied[0].state == "no permissions" && denied[0].usb == "2-1" && denied[0].transport_id == .Some(4)
     assert parse_devices("")?.is_empty()
     assert (try parse_devices("invalid")).is_err()
 }

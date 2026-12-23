@@ -220,7 +220,8 @@ static int packet_size(uint8_t header[24], size_t *length) {
 
 static void stop_bridge(struct bridge *b) {
     atomic_store(&b->stop, 1);
-    shutdown(b->socket, SHUT_RDWR);
+    /* Wake the writer without publishing EOF to the client before cleanup. */
+    shutdown(b->socket, SHUT_RD);
 }
 
 static void *read_usb(void *opaque) {
@@ -240,11 +241,11 @@ static void *read_usb(void *opaque) {
 }
 
 static void destroy_bridge(struct bridge *b) {
-    close(b->socket);
     b->api.release_interface(b->handle, b->ep.iface);
     b->api.close(b->handle);
     b->api.exit(b->context);
     dlclose(b->api.library);
+    close(b->socket);
     free(b);
 }
 

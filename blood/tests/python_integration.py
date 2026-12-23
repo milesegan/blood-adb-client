@@ -8,7 +8,11 @@ import threading
 
 os.environ["ADB_CLIENT_BINARY"] = str(pathlib.Path(sys.argv[1]).resolve())
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "python"))
-from pyadb_client import PyADBServer, PyADBServerDevice, PyDeviceShort
+from pyadb_client import PyADBServer, PyADBServerDevice, PyDeviceShort, PyADBTcpDevice, PyADBUSBDevice
+
+assert isinstance(PyADBTcpDevice.new("127.0.0.1:5555"), PyADBTcpDevice)
+usb = PyADBUSBDevice.new(0x1234, 0x5678)
+assert usb.vendor_id() == 0x1234 and usb.product_id() == 0x5678
 
 
 def exact(sock, size):

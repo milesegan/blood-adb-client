@@ -65,10 +65,14 @@ priv fn send_message(fd: std.os.Fd, command: u32, arg0: u32, arg1: u32, payload:
 }
 
 priv fn read_message(fd: std.os.Fd) -> Message needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let header = parse_message_header(read_exact(fd, 24)?)?
+    let bytes = std.bytes.Bytes.with_capacity(24)
+    let n = std.sys.Net.recv_upto(fd, mut bytes, 24)?
+    if n == 0 { fail .Disconnected }
+    if n < 24 { bytes.push_bytes(read_exact(fd, 24 - n)?) }
+    let header = parse_message_header(bytes)?
     let payload = read_exact(fd, header.length.to_u64())?
-    // Modern adbd can omit the payload checksum, even though older peers require it.
-    if header.checksum != 0 && header.checksum != checksum(payload) { fail .Protocol { message: "ADB message checksum mismatch" } }
+    // We advertise the legacy protocol version, which requires checksums.
+    if header.checksum != checksum(payload) { fail .Protocol { message: "ADB message checksum mismatch" } }
     Message { header, payload }
 }
 
@@ -82,15 +86,17 @@ priv struct Peer {
 pub linear struct Stream {
     priv fd: std.os.Fd
     priv peer: Option<Peer> = .None
+    priv bridged: bool = false
     priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
     priv closed: bool = false
+    priv write_closed: bool = false
 }
 
 priv fn socket_stream(move fd: std.os.Fd) -> Stream {
     Stream { fd: move fd }
 }
 
-priv fn Stream.accept_message(mut s: Stream, peer: Peer) -> bool needs { std.sys.Net } fails { Error, std.sys.IoError } {
+priv fn accept_message(mut s: Stream, peer: Peer) -> bool needs { std.sys.Net } fails { Error, std.sys.IoError } {
     let msg = read_message(s.fd)?
     let h = msg.header
     if h.arg0 != peer.remote || h.arg1 != 1 { fail .Protocol { message: "message belongs to an unexpected ADB channel" } }
@@ -104,7 +110,7 @@ priv fn Stream.accept_message(mut s: Stream, peer: Peer) -> bool needs { std.sys
         }
         CLSE => {
             s.closed = true
-            send_message(s.fd, CLSE, 1, peer.remote, b"")?
+            if !s.write_closed { send_message(s.fd, CLSE, 1, peer.remote, b"")? }
             false
         }
         _ => fail .Protocol { message: "unexpected direct stream command" }
@@ -112,13 +118,13 @@ priv fn Stream.accept_message(mut s: Stream, peer: Peer) -> bool needs { std.sys
 }
 
 pub fn Stream.send(mut s: Stream, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    if s.closed { fail .Protocol { message: "stream is closed" } }
+    if s.closed || s.write_closed { fail .Protocol { message: "stream is closed" } }
     if s.peer is .Some(peer) {
         let at: u64 = 0
         while at < data.len() {
             let len = std.num.min(data.len() - at, peer.max_payload)
             send_message(s.fd, WRTE, 1, peer.remote, data[at..at + len])?
-            while !s.accept_message(peer)? {
+            while !accept_message(mut s, peer)? {
                 if s.closed { fail .Protocol { message: "direct stream closed before write acknowledgement" } }
             }
             at += len
@@ -131,7 +137,7 @@ pub fn Stream.send(mut s: Stream, data: [u8]) needs { std.sys.Net } fails { Erro
 pub fn Stream.recv_upto(mut s: Stream, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if max == 0 { return 0 }
     if s.peer is .Some(peer) {
-        while s.pending.is_empty() && !s.closed { let _ = s.accept_message(peer)? }
+        while s.pending.is_empty() && !s.closed { let _ = accept_message(mut s, peer)? }
         let count = std.num.min(max, s.pending.len())
         into.push_bytes(s.pending.view_of()[0..count])
         s.pending.consume(count)
@@ -160,8 +166,23 @@ pub fn Stream.shutdown_write(mut s: Stream) needs { std.sys.Net } fails { Error,
     std.sys.Net.shutdown_write(s.fd)?
 }
 
-pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
-    let Stream { fd, peer, pending: _, closed } = move s
-    if !closed && peer is .Some(p) { let _: Option<()> = try send_message(fd, CLSE, 1, p.remote, b"") }
+/// Native bridge EOF acknowledges that queued messages have been flushed and
+/// the native connection, including any USB interface claim, has been released.
+priv fn close_transport(move fd: std.os.Fd, bridged: bool) needs { std.sys.Net } {
+    if bridged {
+        let _: Option<()> = try std.sys.Net.shutdown_write(fd)
+        let drain = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+        loop {
+            drain.clear()
+            let count = std.sys.Net.recv_upto(fd, mut drain, MAX_CHUNK) catch { std.sys.IoError { .. } => 0 }
+            if count == 0 { break }
+        }
+    }
     std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
+    let Stream { fd, peer, bridged, pending: _, closed, write_closed } = move s
+    if !closed && !write_closed && peer is .Some(p) { let _: Option<()> = try send_message(fd, CLSE, 1, p.remote, b"") }
+    close_transport(move fd, bridged)
 }

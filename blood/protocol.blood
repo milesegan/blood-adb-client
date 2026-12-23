@@ -4,6 +4,7 @@ namespace adb.client
 @derive(Show, Eq)
 pub enum Error {
     Protocol { message: str }
+    Disconnected
     Remote { message: str }
     Invalid { message: str }
     Unsupported { message: str }

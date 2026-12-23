@@ -119,17 +119,17 @@ pub fn mdns_resolve(records: Vec<MdnsRecord>) -> Vec<DiscoveredDevice> {
     let instances = Set.new<str>()
     for record in records {
         if record is .Ptr { name, instance } {
-            if std.text.ascii_lower_str(name) == ADB_SERVICE { let _ = instances.insert(instance.clone()) }
+            if std.text.ascii_lower_str(name) == ADB_SERVICE { let _ = instances.insert(std.text.ascii_lower_str(instance)) }
         }
     }
     let result: Vec<DiscoveredDevice> = []
     for record in records {
         if record is .Srv { name, target, port } {
-            if !instances.contains(name) || port == 0 || result.any({ d => d.fullname == name }) { continue }
+            if !instances.contains(std.text.ascii_lower_str(name)) || port == 0 || result.any({ d => std.text.ascii_lower_str(d.fullname) == std.text.ascii_lower_str(name) }) { continue }
             let addresses: Vec<str> = []
             for other in records {
                 if other is .Address { name: host, address } {
-                    if host == target && !addresses.contains(address) { addresses.push(address.clone()) }
+                    if std.text.ascii_lower_str(host) == std.text.ascii_lower_str(target) && !addresses.contains(address) { addresses.push(address.clone()) }
                 }
             }
             if !addresses.is_empty() {

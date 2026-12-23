@@ -125,7 +125,6 @@ pub fn SyncSession.pull(mut s: SyncSession, path: str, write: ([u8]) -> () fails
 pub fn SyncSession.push(mut s: SyncSession, source: std.os.Fd, path: str, mode: u32, modified: u32) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
     s.ensure()?
     errdefer { s.usable = false }
-    if path.contains(",") { fail .Invalid { message: "sync SEND path cannot contain a comma" } }
     sync_send(mut s.fd, "SEND", "$path,$mode")?
     let chunk = std.bytes.Bytes.with_capacity(MAX_CHUNK)
     while std.sys.Fs.read_some(source, mut chunk)? > 0 {

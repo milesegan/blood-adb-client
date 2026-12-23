@@ -19,6 +19,7 @@ pub fn DirectDevice.usb(vendor: Option<u16>, product: Option<u16>, private_key: 
 
 priv linear struct Connected {
     fd: std.os.Fd
+    bridged: bool
     max_payload: u64
     features: Vec<str>
 }
@@ -105,7 +106,8 @@ priv fn handshake(d: DirectDevice) -> Connected needs { std.sys.Net, std.sys.Pro
         .Tcp(address) => std.sys.Net.connect(address, .None)?
         .Usb { vendor, product } => usb_socket(vendor, product)?
     }
-    errdefer std.sys.Net.close_quiet(move fd)
+    let bridged = d.target is .Usb { .. }
+    errdefer close_transport(move fd, bridged)
     send_message(fd, CNXN, 0x01000000, MAX_MESSAGE.to_u32(), b"host::adb.client\x00")?
     let msg = read_handshake(fd)?
     if msg.header.command == AUTH { msg = with_private_key(d) { key => authenticate(fd, msg, key)? }? }
@@ -117,6 +119,7 @@ priv fn handshake(d: DirectDevice) -> Connected needs { std.sys.Net, std.sys.Pro
         }
         std.sys.Net.close_quiet(move fd)
         fd = std.os.from_raw(raw)
+        bridged = true
         msg = read_handshake(fd)?
     }
     if msg.header.command != CNXN || msg.header.arg1 == 0 { fail .Protocol { message: "expected ADB CNXN handshake response" } }
@@ -130,12 +133,12 @@ priv fn handshake(d: DirectDevice) -> Connected needs { std.sys.Net, std.sys.Pro
         let list = tail[0..end].clone()
         features = list.split(",").filter { x => !x.is_empty() }
     }
-    Connected { fd: move fd, max_payload: std.num.min(MAX_MESSAGE, msg.header.arg1.to_u64()), features }
+    Connected { fd: move fd, bridged, max_payload: std.num.min(MAX_MESSAGE, msg.header.arg1.to_u64()), features }
 }
 
 priv fn open_direct(move connection: Connected, service_name: str) -> Stream needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let Connected { fd, max_payload, features: _ } = move connection
-    errdefer std.sys.Net.close_quiet(move fd)
+    let Connected { fd, bridged, max_payload, features: _ } = move connection
+    errdefer close_transport(move fd, bridged)
     let name = std.bytes.Bytes.new()
     name.push_str(service_name)
     name.push_byte(0)
@@ -145,7 +148,7 @@ priv fn open_direct(move connection: Connected, service_name: str) -> Stream nee
     if reply.header.command != OKAY || reply.header.arg1 != 1 || reply.header.arg0 == 0 {
         fail .Remote { message: "adbd did not open service $service_name" }
     }
-    Stream { fd: move fd, peer: .Some(Peer { remote: reply.header.arg0, max_payload }) }
+    Stream { fd: move fd, bridged, peer: .Some(Peer { remote: reply.header.arg0, max_payload }) }
 }
 
 pub fn DirectDevice.open(d: DirectDevice, service_name: str) -> Stream needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
@@ -153,8 +156,8 @@ pub fn DirectDevice.open(d: DirectDevice, service_name: str) -> Stream needs { s
 }
 
 pub fn DirectDevice.features(d: DirectDevice) -> Vec<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
-    let Connected { fd, max_payload: _, features } = handshake(d)?
-    std.sys.Net.close_quiet(move fd)
+    let Connected { fd, bridged, max_payload: _, features } = handshake(d)?
+    close_transport(move fd, bridged)
     move features
 }
 
@@ -177,6 +180,24 @@ pub fn DirectDevice.service_bytes(d: DirectDevice, service_name: str) -> std.byt
 
 pub fn DirectDevice.service_text(d: DirectDevice, service_name: str) -> str needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
     std.text.from_utf8_lossy(d.service_bytes(service_name)?)
+}
+
+/// Root and unroot can restart adbd before the logical channel closes.
+pub fn DirectDevice.restart_service(d: DirectDevice, service_name: str) -> str needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let stream = d.open(service_name)?
+    defer stream.close()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count = stream.recv_upto(mut bytes, MAX_CHUNK) catch {
+            Error.Disconnected => {
+                if bytes.is_empty() { fail .Disconnected }
+                0
+            }
+            _ => ?
+        }
+        if count == 0 { break }
+    }
+    std.text.from_utf8_lossy(bytes)
 }
 
 pub fn DirectDevice.sync(d: DirectDevice) -> SyncSession needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {

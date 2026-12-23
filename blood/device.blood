@@ -59,7 +59,7 @@ priv fn decode_shell(mut fd: Stream) -> ShellResult needs { std.sys.Net } fails 
     loop {
         let first = std.bytes.Bytes.new()
         let count = fd.recv_upto(mut first, 5)?
-        if count == 0 { break }
+        if count == 0 { fail .Protocol { message: "shell v2 ended before exit status" } }
         if count < 5 { first.push_bytes(fd.read_exact(5 - count)?) }
         let header = first.view_of()
         let channel = header[0]
@@ -95,12 +95,19 @@ pub fn Device.shell(d: Device, command: str) -> ShellResult needs { std.sys.Net 
 }
 
 /// Run an exec service with a complete binary input and collect output.
-pub fn Device.exec(d: Device, command: str, input: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    let fd = d.open("exec:$command")?
-    defer fd.close()
-    if !input.is_empty() { fd.send(input)? }
-    fd.shutdown_write()?
-    fd.read_until_eof()?
+pub fn Device.exec(d: Device, command: str, input: [u8]) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let v2 = d.features()?.contains("shell_v2")
+    let stream = d.open(if v2 { "shell,v2,raw:$command" } else { "exec:$command" })?
+    defer stream.close()
+    let output = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let _ = proxy_duplex(mut stream, v2, false, { mut chunk =>
+        let n = std.num.min(MAX_CHUNK, input.len() - at)
+        chunk.push_bytes(input[at..at + n])
+        at += n
+        n
+    }, { _, bytes => output.push_bytes(bytes) })?
+    move output
 }
 
 /// Quote an argument for the Android shell, preserving spaces and apostrophes.

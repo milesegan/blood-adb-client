@@ -109,17 +109,12 @@ priv fn local_command(d: Device, args: Vec<str>) -> u8 needs { std.sys.Net, std.
     match cmd {
         "shell" => {
             if args.len() == 1 { return d.interactive_shell()? }
-            return output_shell(d.shell(std.text.join(args.slice(1, args.len()), " "))?)?
+            return d.stream_shell(std.text.join(args.slice(1, args.len()), " "))?
         },
         "shell-result" => {
             output_shell_json(d.shell(argument(args, 1, "shell command")?)?)?
         },
-        "exec" => {
-            let input = std.bytes.Bytes.new()
-            while std.sys.Stdio.read_in(mut input)? > 0 {}
-            let result = d.exec(std.text.join(args.slice(1, args.len()), " "), input)?
-            std.sys.Stdio.write_out(result)?
-        },
+        "exec" => return d.stream_exec(std.text.join(args.slice(1, args.len()), " "))?,
         "push" => d.push_file(argument(args, 1, "local file")?, argument(args, 2, "remote path")?)?,
         "pull" => d.pull_file(argument(args, 1, "remote path")?, argument(args, 2, "local file")?)?,
         "stat" => line(std.text.show(d.stat(argument(args, 1, "remote path")?)?))?,
@@ -229,6 +224,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, NativeTransport } {
         try { run_cli(std.os.args())? } catch {
             Error.Protocol(message) | Error.Remote(message) | Error.Invalid(message) | Error.Unsupported(message) => { std.sys.Stdio.eprintln(message); 1 }
+            Error.Disconnected => { std.sys.Stdio.eprintln("ADB connection closed unexpectedly"); 1 }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("ADB I/O failed: $kind $path"); 1 }
             std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("ADB server start failed"); 1 }
         }
@@ -260,8 +256,9 @@ priv fn direct_command(d: DirectDevice, rest: Vec<str>) -> u8 needs { std.sys.Ne
         },
         "shell" => {
             if rest.len() < 2 { return d.interactive_shell()? }
-            return output_shell(d.shell(std.text.join(rest.slice(1, rest.len()), " "))?)?
+            return d.stream_shell(std.text.join(rest.slice(1, rest.len()), " "))?
         },
+        "exec" => return d.stream_exec(std.text.join(rest.slice(1, rest.len()), " "))?,
         "push" => d.push_file(argument(rest, 1, "local file")?, argument(rest, 2, "remote path")?)?,
         "pull" => d.pull_file(argument(rest, 1, "remote path")?, argument(rest, 2, "local file")?)?,
         "stat" => line(std.text.show(d.stat(argument(rest, 1, "remote path")?)?))?,
@@ -269,8 +266,8 @@ priv fn direct_command(d: DirectDevice, rest: Vec<str>) -> u8 needs { std.sys.Ne
         "run" => return output_shell(d.shell(activity_command(rest)?)?)?,
         "list" => for entry in d.list(argument(rest, 1, "remote path")?)? { line("${entry.kind()}: ${entry.name} (${entry.stat.size} bytes)")? },
         "host-features" => for feature in d.features()? { line(feature)? },
-        "root" => line(d.service_text("root:")?)?,
-        "unroot" => line(d.service_text("unroot:")?)?,
+        "root" => line(d.restart_service("root:")?)?,
+        "unroot" => line(d.restart_service("unroot:")?)?,
         "remount" => line(d.service_text("remount:")?)?,
         "enable-verity" => line(d.service_text("enable-verity:")?)?,
         "disable-verity" => line(d.service_text("disable-verity:")?)?,

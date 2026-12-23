@@ -1,5 +1,7 @@
 """Deterministic direct-adbd protocol peer, including legacy RSA authentication."""
 import pathlib
+import select
+import time
 import socket
 import ctypes
 import base64
@@ -199,6 +201,62 @@ def tls_shell(sock, certificate, key):
         assert recv(conn) == (b"CLSE", 1, 8, b"")
 
 
+def stalled_tls_close(certificate, key):
+    """A stalled write stays live until the owner closes, then releases promptly."""
+    native = pathlib.Path(__file__).resolve().parents[1] / "native" / "tls.c"
+    library = key.parent / ("tls-bridge.dylib" if sys.platform == "darwin" else "tls-bridge.so")
+    flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+    libs = [] if sys.platform == "darwin" else ["-ldl"]
+    subprocess.run(["clang", "-std=c11", "-pthread", *flags, str(native), "-o", str(library), *libs], check=True, capture_output=True)
+    bridge = ctypes.CDLL(str(library))
+    upgrade = bridge.blood_adb_tls_upgrade
+    upgrade.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+    upgrade.restype = ctypes.c_int32
+    errors = []
+    stop = threading.Event()
+    raw, remote = socket.socketpair()
+    with raw, remote:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+
+        def peer():
+            try:
+                with TlsPeer(remote, certificate, key):
+                    assert stop.wait(20), "TLS close test did not complete"
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=peer, daemon=True)
+        thread.start()
+        encoded_key = os.fsencode(key)
+        fd = upgrade(raw.fileno(), encoded_key, len(encoded_key))
+        assert fd >= 0, fd
+        raw.close()
+        try:
+            with socket.socket(fileno=fd) as owner:
+                owner.setblocking(False)
+                total = 0
+                until = time.monotonic() + 4
+                while time.monotonic() < until:
+                    try:
+                        total += owner.send(b"x" * 65536)
+                    except BlockingIOError:
+                        if not select.select([], [owner], [], 0.25)[1]:
+                            break
+                else:
+                    raise AssertionError("could not stall native TLS write")
+                assert total > 0
+                assert not select.select([owner], [], [], 5.2)[0], "open TLS transfer timed out"
+                owner.shutdown(socket.SHUT_WR)
+                owner.settimeout(7)
+                assert owner.recv(1) == b"", "bridge did not acknowledge owner shutdown"
+        finally:
+            stop.set()
+            thread.join(3)
+        assert not thread.is_alive()
+        if errors:
+            raise errors[0]
+
+
 def stat(sock):
     handshake(sock)
     open_channel(sock, b"sync:")
@@ -227,7 +285,77 @@ def multiplex(sock):
     assert recv(sock) == (b"CLSE", 2, 9, b"")
 
 
-def invoke(handler, args):
+def restart(sock):
+    handshake(sock)
+    open_channel(sock, b"root:")
+    write(sock, b"restarting adbd as root\n")
+
+
+def bad_checksum(sock):
+    handshake(sock)
+    open_channel(sock, b"shell,v2,raw:bad")
+    tag = struct.unpack("<I", b"WRTE")[0]
+    payload = struct.pack("<BI", 3, 1) + b"\x00"
+    sock.sendall(struct.pack("<6I", tag, 8, 1, len(payload), 0, tag ^ 0xffffffff) + payload)
+
+
+def multiplex_large(sock):
+    handshake(sock)
+    assert recv(sock) == (b"OPEN", 1, 0, b"shell:first\x00")
+    send(sock, b"OKAY", 8, 1)
+    assert recv(sock) == (b"OPEN", 2, 0, b"shell:second\x00")
+    send(sock, b"OKAY", 9, 2)
+    chunk = b"x" * (1024 * 1024)
+    for _ in range(17):
+        send(sock, b"WRTE", 9, 2, chunk)
+        assert recv(sock) == (b"OKAY", 2, 9, b"")
+    send(sock, b"CLSE", 9, 2)
+    assert recv(sock) == (b"CLSE", 2, 9, b"")
+    write(sock, b"first")
+    send(sock, b"CLSE", 8, 1)
+    assert recv(sock) == (b"CLSE", 1, 8, b"")
+
+
+def direct_exec(sock):
+    handshake(sock)
+    open_channel(sock, b"shell,v2,raw:cat")
+    assert recv(sock) == (b"WRTE", 1, 8, struct.pack("<BI", 0, 3) + b"in\0")
+    send(sock, b"OKAY", 8, 1)
+    assert recv(sock) == (b"WRTE", 1, 8, struct.pack("<BI", 4, 0))
+    send(sock, b"OKAY", 8, 1)
+    write(sock, struct.pack("<BI", 1, 3) + b"in\0")
+    write(sock, struct.pack("<BI", 3, 1) + b"\x00")
+    assert recv(sock) == (b"CLSE", 1, 8, b"")
+
+
+def direct_exec_large(sock):
+    handshake(sock)
+    open_channel(sock, b"shell,v2,raw:duplex")
+    assert recv(sock) == (b"WRTE", 1, 8, struct.pack("<BI", 0, 3) + b"in\0")
+    # Send more than the ordinary direct stream queue limit before acknowledging stdin.
+    size = 17 * 1024 * 1024
+    write(sock, struct.pack("<BI", 1, size))
+    for _ in range(17):
+        write(sock, b"x" * (1024 * 1024))
+    send(sock, b"OKAY", 8, 1)
+    assert recv(sock) == (b"WRTE", 1, 8, struct.pack("<BI", 4, 0))
+    send(sock, b"OKAY", 8, 1)
+    write(sock, struct.pack("<BI", 3, 1) + b"\x00")
+    assert recv(sock) == (b"CLSE", 1, 8, b"")
+
+
+def legacy_exec(sock):
+    assert recv(sock)[0] == b"CNXN"
+    send(sock, b"CNXN", 0x01000000, 4096, b"device::\x00")
+    open_channel(sock, b"exec:legacy")
+    assert recv(sock) == (b"WRTE", 1, 8, b"in\0")
+    send(sock, b"OKAY", 8, 1)
+    assert recv(sock) == (b"CLSE", 1, 8, b"")
+    # No CLSE acknowledgement: the caller must still finish.
+    assert sock.recv(1) == b""
+
+
+def invoke(handler, args, *, expected=0, stdin=None):
     errors = []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -246,10 +374,10 @@ def invoke(handler, args):
 
         t = threading.Thread(target=peer, daemon=True)
         t.start()
-        result = subprocess.run([BINARY, "tcp", address, *args], capture_output=True, timeout=12)
+        result = subprocess.run([BINARY, "tcp", address, *args], capture_output=True, timeout=20, input=stdin)
         t.join(10)
         assert not t.is_alive()
-        if result.returncode != 0:
+        if result.returncode != expected:
             raise AssertionError((result.stdout, result.stderr)) from (errors[0] if errors else None)
         if errors:
             raise errors[0]
@@ -260,6 +388,12 @@ if __name__ == "__main__":
     assert invoke(shell, ["shell", "echo", "test"]) == b"test\n"
     assert b"size: 9" in invoke(stat, ["stat", "/foo"])
     assert invoke(multiplex, ["shell-many", "first", "second"]) == b"first\nsecond\n"
+    assert invoke(restart, ["root"]) == b"restarting adbd as root\n\n"
+    invoke(bad_checksum, ["shell", "bad"], expected=1)
+    assert invoke(multiplex_large, ["shell-many", "first", "second"]) == b"first" + b"x" * (17 * 1024 * 1024)
+    assert invoke(direct_exec, ["exec", "cat"], stdin=b"in\0") == b"in\0"
+    assert invoke(direct_exec_large, ["exec", "duplex"], stdin=b"in\0") == b"x" * (17 * 1024 * 1024)
+    assert invoke(legacy_exec, ["exec", "legacy"], stdin=b"in\0") == b""
     with tempfile.TemporaryDirectory() as directory:
         assert invoke(authorize_unknown_key, ["-k", str(pathlib.Path(directory, "absent.key")), "shell", "echo", "test"]) == b"test\n"
         key = pathlib.Path(directory, "key.pem")
@@ -271,4 +405,5 @@ if __name__ == "__main__":
         certificate = pathlib.Path(directory, "server.crt")
         subprocess.run(["openssl", "req", "-x509", "-new", "-key", str(key), "-subj", "/CN=localhost", "-days", "1", "-out", str(certificate)], check=True, capture_output=True)
         assert invoke(lambda conn: tls_shell(conn, certificate, key), ["-k", str(key), "shell", "echo", "test"]) == b"test\n"
+        stalled_tls_close(certificate, key)
     print("Direct ADB TCP integration tests passed")

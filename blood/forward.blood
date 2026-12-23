@@ -8,35 +8,68 @@ priv fn endpoint_port(endpoint: str, allow_zero: bool) -> u16 fails { Error } {
 }
 
 priv fn relay(mut mux: Multiplexer, id: u32, local: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
-    let at = id.to_u64() - 1
+    let at = channel_index(mux, id)?
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
-    std.sys.Poll.register_fd(mut poller, mux.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    std.sys.Poll.register_fd(mut poller, local.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let remote_token = std.sys.Token { raw: 1 }
+    let local_token = std.sys.Token { raw: 2 }
+    let reading = std.sys.Interest.of(.Readable)
+    let writing = std.sys.Interest.of(.Writable)
+    std.sys.Net.set_nonblocking(local, true)?
+    std.sys.Poll.register_fd(mut poller, mux.fd.borrow(), remote_token, reading)?
+    std.sys.Poll.register_fd(mut poller, local.borrow(), local_token, reading)?
     let events: Vec<std.sys.PollEvent> = []
-    let bytes = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    let queued = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    let registered = true
+    let local_ended = false
+    let sent: u64 = 0
+    let limit = 16 * MAX_MESSAGE
     loop {
-        while !mux.channels[at].pending.is_empty() {
-            bytes.clear()
-            let _ = mux.recv(id, mut bytes, MAX_CHUNK)?
-            std.sys.Net.send(local, bytes)?
+        if mux.channels[at].closed && mux.channels[at].pending.is_empty() { return }
+        if local_ended && sent == queued.len() && !mux.channels[at].awaiting && mux.channels[at].pending.is_empty() { return }
+        if !mux.channels[at].closed && !mux.channels[at].awaiting && sent < queued.len() {
+            let n = std.num.min(std.num.min(mux.max_payload, 4096), queued.len() - sent)
+            send_message(mux.fd, WRTE, id, mux.channels[at].remote, queued.view_of()[sent..sent + n])?
+            sent += n
+            if sent == queued.len() || (sent >= MAX_CHUNK && sent >= queued.len() / 2) {
+                queued.consume(sent)
+                sent = 0
+            }
+            mux.channels[at].awaiting = true
         }
-        if mux.channels[at].closed { return }
+        let interest = std.sys.Interest.empty()
+        if !local_ended && !mux.channels[at].closed && queued.len() - sent < limit { interest = reading }
+        if !mux.channels[at].pending.is_empty() { interest = interest.union(writing) }
+        if interest.is_empty() {
+            if registered { std.sys.Poll.deregister_fd(mut poller, local.borrow())?; registered = false }
+        } else if registered { std.sys.Poll.modify_fd(mut poller, local.borrow(), local_token, interest)? }
+        else { std.sys.Poll.register_fd(mut poller, local.borrow(), local_token, interest)?; registered = true }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
         for event in events {
-            if event.token.raw == 1 { mux.dispatch()? }
-            else if event.token.raw == 2 && !mux.channels[at].closed {
-                bytes.clear()
-                if std.sys.Net.recv_upto(local, mut bytes, MAX_CHUNK)? == 0 { return }
-                mux.send(id, bytes)?
+            if event.token.raw == remote_token.raw { mux.dispatch()? }
+            else {
+                if event.writable && !mux.channels[at].pending.is_empty() {
+                    let n = std.sys.Net.send_from(local, mux.channels[at].pending, 0) catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => 0
+                        std.sys.IoError { .. } => return
+                    }
+                    consume_channel(mut mux, at, n)?
+                }
+                if (event.readable || event.hangup || event.error) && !local_ended && !mux.channels[at].closed && queued.len() - sent < limit {
+                    let n = std.sys.Net.recv_upto(local, mut queued, std.num.min(MAX_CHUNK, limit - (queued.len() - sent))) catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => MAX_CHUNK
+                        std.sys.IoError { .. } => return
+                    }
+                    if n == 0 { local_ended = true }
+                }
             }
         }
     }
 }
 
 priv fn relay_forwarded(mut mux: Multiplexer, client: std.os.Fd, endpoint: str) needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
-    let id = mux.open(endpoint)?
+    let id = mux.open(endpoint) catch { Error.Remote { .. } => return, _ => ? }
     defer mux.close_channel(id)?
     relay(mut mux, id, client)?
 }
@@ -90,8 +123,10 @@ pub fn DirectDevice.reverse(d: DirectDevice, remote: str, local: str) needs { st
             .Ok(fd) => {
                 defer std.sys.Net.close_quiet(move fd)
                 defer mux.close_channel(id)?
-                mux.accept_incoming(id)?
-                relay(mut mux, id, fd)?
+                if !mux.channels[channel_index(mux, id)?].closed {
+                    mux.accept_incoming(id)?
+                    relay(mut mux, id, fd)?
+                }
             }
             .Err(_) => mux.close_channel(id)?
         }

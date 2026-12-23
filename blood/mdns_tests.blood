@@ -13,7 +13,7 @@ test "mDNS query and DNS compression pointer bounds" {
 test "mDNS resolved device" {
     let records: Vec<MdnsRecord> = [
         .Ptr { name: "_adb-tls-connect._tcp.local", instance: "phone._adb-tls-connect._tcp.local" },
-        .Srv { name: "phone._adb-tls-connect._tcp.local", target: "phone.local", port: 38123 },
+        .Srv { name: "Phone._adb-tls-connect._tcp.local", target: "Phone.local", port: 38123 },
         .Address { name: "phone.local", address: "192.0.2.1" }
     ]
     let devices = mdns_resolve(records)

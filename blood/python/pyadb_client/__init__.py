@@ -118,6 +118,10 @@ class PyADBTcpDevice(_Device):
         super().__init__(prefix)
 
     @classmethod
+    def new(cls, address: str) -> PyADBTcpDevice:
+        return cls(address)
+
+    @classmethod
     def new_with_custom_private_key(cls, address: str, private_key_path: str | Path) -> PyADBTcpDevice:
         return cls(address, private_key_path)
 
@@ -130,8 +134,18 @@ class PyADBUSBDevice(_Device):
         if private_key_path is not None:
             prefix.extend(["-k", str(private_key_path)])
         super().__init__(prefix)
-        self.vendor_id = vendor_id
-        self.product_id = product_id
+        self._vendor_id = vendor_id
+        self._product_id = product_id
+
+    def vendor_id(self) -> int:
+        return self._vendor_id
+
+    def product_id(self) -> int:
+        return self._product_id
+
+    @classmethod
+    def new(cls, vendor_id: int, product_id: int) -> PyADBUSBDevice:
+        return cls(vendor_id, product_id)
 
     @classmethod
     def autodetect(cls) -> PyADBUSBDevice:

@@ -18,7 +18,7 @@ priv fn show_shell_packet(mut stream: Stream, v2: bool) -> Option<u8> needs { st
         return .None
     }
     let n = stream.recv_upto(mut bytes, 5)?
-    if n == 0 { return .Some(0) }
+    if n == 0 { fail .Protocol { message: "shell v2 ended before exit status" } }
     if n < 5 { bytes.push_bytes(stream.read_exact(5 - n)?) }
     let channel = bytes.view_of()[0]
     let size = std.bytes.load_u32_le(bytes, 1).to_u64()
@@ -37,43 +37,237 @@ priv fn show_shell_packet(mut stream: Stream, v2: bool) -> Option<u8> needs { st
     .None
 }
 
-priv fn interactive_loop(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { Error, std.sys.IoError } {
+priv fn display_shell(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    loop {
+        if show_shell_packet(mut stream, v2)? is .Some(code) { return code }
+    }
+}
+
+pub fn Device.stream_shell(d: Device, command: str) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let v2 = d.features()?.contains("shell_v2")
+    let stream = d.open(if v2 { "shell,v2,raw:$command" } else { "shell:$command" })?
+    defer stream.close()
+    display_shell(mut stream, v2)?
+}
+
+pub fn DirectDevice.stream_shell(d: DirectDevice, command: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let connection = handshake(d)?
+    let v2 = connection.features.contains("shell_v2")
+    let stream = open_direct(move connection, if v2 { "shell,v2,raw:$command" } else { "shell:$command" })?
+    defer stream.close()
+    display_shell(mut stream, v2)?
+}
+
+/// Empty stdin is pollable through pipes and terminals. Regular files and
+/// /dev/null are read directly when the platform cannot register them.
+priv fn stdin_pollable() -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(0)
+    let info = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    if info is .Ok(stat) {
+        // kqueue may report no event at a regular file's EOF; epoll refuses it.
+        if stat.kind == .File { return false }
+        if stat.file_id() is .Some(id) && (try std.sys.Fs.stat("/dev/null")) is .Ok(null_stat) {
+            if null_stat.file_id() == .Some(id) { return false }
+        }
+    }
+    true
+}
+
+priv fn watch_input(mut poller: std.sys.Poller, token: std.sys.Token) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    try {
+        std.sys.Poll.register(mut poller, 0, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: .Denied, .. } => false
+        std.sys.IoError { kind: .Invalid, .. } => false
+        _ => ?
+    }
+}
+
+/// Incrementally decode shell v2 even when the wire splits a header or payload.
+priv struct ShellDecoder {
+    header: std.bytes.Bytes = std.bytes.Bytes.new()
+    channel: u8 = 0
+    remaining: u64 = 0
+    status: Option<u8> = .None
+}
+
+priv fn ShellDecoder.feed(mut decoder: ShellDecoder, bytes: [u8], visit: (u8, [u8]) -> () fails E) fails { Error, E } {
+    let at: u64 = 0
+    while at < bytes.len() && decoder.status.is_none() {
+        if decoder.remaining == 0 {
+            let n = std.num.min(5 - decoder.header.len(), bytes.len() - at)
+            decoder.header.push_bytes(bytes[at..at + n])
+            at += n
+            if decoder.header.len() < 5 { return }
+            decoder.channel = decoder.header.view_of()[0]
+            decoder.remaining = std.bytes.load_u32_le(decoder.header, 1).to_u64()
+            decoder.header.clear()
+            if decoder.channel == 3 {
+                if decoder.remaining != 1 { fail .Protocol { message: "invalid shell exit packet" } }
+            } else if decoder.channel != 1 && decoder.channel != 2 {
+                fail .Protocol { message: "unknown shell output channel" }
+            }
+        } else {
+            let n = std.num.min(decoder.remaining, bytes.len() - at)
+            if decoder.channel == 3 { decoder.status = .Some(bytes[at]) }
+            else { visit(decoder.channel, bytes[at..at + n])? }
+            at += n
+            decoder.remaining -= n
+        }
+    }
+}
+
+priv fn shell_frame(channel: u8, data: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.with_capacity(data.len() + 5)
+    frame.push_byte(channel)
+    frame.push_u32_le(data.len().to_u32())
+    frame.push_bytes(data)
+    frame
+}
+
+priv fn queue_input(mut tx: std.bytes.Bytes, v2: bool, read: (mut std.bytes.Bytes) -> u64 fails E) -> bool fails E {
+    let data = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    let n = read(mut data)?
+    if v2 { tx = shell_frame(if n == 0 { 4 } else { 0 }, data) }
+    else { tx = move data }
+    n == 0
+}
+
+/// Nonblocking proxy socket pump. Exactly one input chunk is queued at a time,
+/// and read readiness is serviced independently of partial socket writes.
+priv fn proxy_duplex(mut stream: Stream, v2: bool, stdin: bool, read: (mut std.bytes.Bytes) -> u64 fails E, visit: (u8, [u8]) -> () fails E) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError, E } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     let input_token = std.sys.Token { raw: 1 }
     let socket_token = std.sys.Token { raw: 2 }
-    std.sys.Poll.register(mut poller, 0, input_token, std.sys.Interest.of(.Readable))?
-    std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), socket_token, std.sys.Interest.of(.Readable))?
+    let reading = std.sys.Interest.of(.Readable)
+    let poll_input = if stdin { watch_input(mut poller, input_token)? } else { false }
+    std.sys.Net.set_nonblocking(stream.fd, true)?
+    std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), socket_token, reading)?
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    let decoder = ShellDecoder {}
     let events: Vec<std.sys.PollEvent> = []
-    let input = std.bytes.Bytes.with_capacity(MAX_CHUNK)
-    let stdin_open = true
+    let input_ready = !poll_input
+    let ended = false
+    let at: u64 = 0
     loop {
-        if !stream.pending.is_empty() {
-            if show_shell_packet(mut stream, v2)? is .Some(code) { return code }
-            continue
+        if input_ready && !ended && input.is_empty() {
+            input_ready = false
+            if poll_input { std.sys.Poll.deregister(mut poller, 0)? }
+            ended = queue_input(mut input, v2, read)?
+            if input.is_empty() { stream.shutdown_write()? }
+            else { std.sys.Poll.modify_fd(mut poller, stream.fd.borrow(), socket_token, reading.with(.Writable))? }
         }
         events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
         for event in events {
             if event.token.raw == socket_token.raw {
-                if show_shell_packet(mut stream, v2)? is .Some(code) { return code }
-            } else if event.token.raw == input_token.raw && stdin_open {
-                input.clear()
-                let received = std.sys.Stdio.read_in(mut input)?
-                if received == 0 {
-                    stdin_open = false
-                    std.sys.Poll.deregister(mut poller, 0)?
-                    if v2 { send_shell_input(mut stream, 4, b"")? }
-                    else if stream.peer.is_none() { stream.shutdown_write()? }
-                    else { return 0 }
-                } else if v2 {
-                    send_shell_input(mut stream, 0, input)?
-                } else {
-                    stream.send(input)?
+                if event.readable || event.hangup || event.error {
+                    output.clear()
+                    let n = std.sys.Net.recv_upto(stream.fd, mut output, MAX_CHUNK) catch { std.sys.IoError { kind: .WouldBlock, .. } => MAX_CHUNK, _ => ? }
+                    if n == 0 {
+                        if v2 { fail .Protocol { message: "shell v2 ended before exit status" } }
+                        return 0
+                    }
+                    if v2 {
+                        decoder.feed(output, visit)?
+                        if decoder.status is .Some(code) { return code }
+                    } else if !output.is_empty() { visit(1, output)? }
                 }
-            }
+                if event.writable && !input.is_empty() {
+                    at += std.sys.Net.send_from(stream.fd, input, at) catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+                    if at == input.len() {
+                        input.clear()
+                        at = 0
+                        std.sys.Poll.modify_fd(mut poller, stream.fd.borrow(), socket_token, reading)?
+                        if !ended {
+                            if poll_input { std.sys.Poll.register(mut poller, 0, input_token, reading)? }
+                            else { input_ready = true }
+                        }
+                    }
+                }
+            } else if !ended { input_ready = true }
         }
     }
+}
+
+priv fn write_shell_output(channel: u8, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if channel == 2 { std.sys.Stdio.write_err_bytes(bytes)? }
+    else { std.sys.Stdio.write_out(bytes)? }
+}
+
+/// ADB permits one unacknowledged WRTE per direction. Keep reading and
+/// rendering peer packets while our input is awaiting its acknowledgement.
+priv fn direct_duplex(mut stream: Stream, peer: Peer, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let input_token = std.sys.Token { raw: 1 }
+    let socket_token = std.sys.Token { raw: 2 }
+    let reading = std.sys.Interest.of(.Readable)
+    let poll_input = if stdin_pollable() { watch_input(mut poller, input_token)? } else { false }
+    std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), socket_token, reading)?
+    let input = std.bytes.Bytes.new()
+    let decoder = ShellDecoder {}
+    let events: Vec<std.sys.PollEvent> = []
+    let input_ready = !poll_input
+    let ended = false
+    let awaiting = false
+    let at: u64 = 0
+    loop {
+        if !stream.pending.is_empty() {
+            if v2 {
+                decoder.feed(stream.pending, { channel, bytes => write_shell_output(channel, bytes)? })?
+                if decoder.status is .Some(code) { return code }
+            } else { std.sys.Stdio.write_out(stream.pending)? }
+            stream.pending.clear()
+        }
+        if stream.closed {
+            if v2 { fail .Protocol { message: "shell v2 ended before exit status" } }
+            return 0
+        }
+        if !awaiting {
+            if !input.is_empty() && at == input.len() {
+                input.clear()
+                at = 0
+                if !ended {
+                    if poll_input { std.sys.Poll.register(mut poller, 0, input_token, reading)? }
+                    else { input_ready = true }
+                }
+            }
+            if input_ready && !ended && input.is_empty() {
+                input_ready = false
+                if poll_input { std.sys.Poll.deregister(mut poller, 0)? }
+                ended = queue_input(mut input, v2, { mut bytes => std.sys.Stdio.read_in(mut bytes)? })?
+                if input.is_empty() {
+                    // A legacy logical stream has no half-close or mandatory CLSE acknowledgement.
+                    send_message(stream.fd, CLSE, 1, peer.remote, b"")?
+                    stream.write_closed = true
+                    return 0
+                }
+            }
+            if at < input.len() {
+                let n = std.num.min(std.num.min(peer.max_payload, 4096), input.len() - at)
+                send_message(stream.fd, WRTE, 1, peer.remote, input.view_of()[at..at + n])?
+                at += n
+                awaiting = true
+            }
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for event in events {
+            if event.token.raw == socket_token.raw {
+                if accept_message(mut stream, peer)? { awaiting = false }
+            } else if !ended { input_ready = true }
+        }
+    }
+}
+
+priv fn interactive_loop(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if stream.peer is .Some(peer) { return direct_duplex(mut stream, peer, v2)? }
+    proxy_duplex(mut stream, v2, stdin_pollable(), { mut bytes => std.sys.Stdio.read_in(mut bytes)? }, { channel, bytes => write_shell_output(channel, bytes)? })?
 }
 
 priv fn interactive(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -106,4 +300,21 @@ pub fn DirectDevice.interactive_shell(d: DirectDevice) -> u8 needs { std.sys.Net
     let stream = open_direct(move connection, if v2 { "shell,v2,pty:" } else { "shell:" })?
     defer stream.close()
     interactive(mut stream, v2)?
+}
+
+/// Stream binary exec data, using shell v2 stdin EOF when the device supports it.
+pub fn Device.stream_exec(d: Device, command: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let v2 = d.features()?.contains("shell_v2")
+    let stream = d.open(if v2 { "shell,v2,raw:$command" } else { "exec:$command" })?
+    defer stream.close()
+    interactive_loop(mut stream, v2)?
+}
+
+pub fn DirectDevice.stream_exec(d: DirectDevice, command: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let connection = handshake(d)?
+    let v2 = connection.features.contains("shell_v2")
+    // On modern adbd, raw shell v2 provides stdin EOF independently of channel close.
+    let stream = open_direct(move connection, if v2 { "shell,v2,raw:$command" } else { "exec:$command" })?
+    defer stream.close()
+    interactive_loop(mut stream, v2)?
 }

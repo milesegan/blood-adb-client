@@ -52,7 +52,10 @@ pub fn Server.connect_device(s: Server, address: str) -> str needs { std.sys.Net
 }
 
 pub fn Server.disconnect_device(s: Server, address: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    s.text("host:disconnect:$address")?
+    let reply = s.text("host:disconnect:$address")?
+    if address.is_empty() && reply.is_empty() { return reply }
+    if !reply.starts_with("disconnected") { fail .Remote { message: reply } }
+    reply
 }
 
 pub fn Server.pair(s: Server, address: str, code: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
@@ -95,9 +98,11 @@ pub fn parse_devices(text: str) -> Vec<DeviceInfo> fails { Error } {
         let rest = line[sep + 1..line.len()].trim()
         let words = rest.split(" ").filter { x => !x.is_empty() }
         if words.is_empty() { fail .Protocol { message: "missing device state" } }
-        let device = DeviceInfo { identifier: serial.clone(), state: words[0].clone() }
+        let no_permissions = rest == "no permissions" || rest.starts_with("no permissions ")
+        let device = DeviceInfo { identifier: serial.clone(), state: if no_permissions { "no permissions" } else { words[0].clone() } }
         let field: u8 = 0
-        for i in 1..words.len() {
+        let first_field: u64 = if no_permissions { 2 } else { 1 }
+        for i in first_field..words.len() {
             let word = words[i]
             if word.starts_with("usb:") { device.usb = word[4..word.len()].clone(); field = 0 }
             else if word.starts_with("product:") { device.product = word[8..word.len()].clone(); field = 1 }
@@ -111,7 +116,7 @@ pub fn parse_devices(text: str) -> Vec<DeviceInfo> fails { Error } {
             } else if field == 1 { device.product.push(" $word") }
             else if field == 2 { device.model.push(" $word") }
             else if field == 3 { device.device.push(" $word") }
-            else if device.usb.is_empty() && i == 1 { device.usb = word.clone() }
+            else if !no_permissions && device.usb.is_empty() && i == 1 { device.usb = word.clone() }
         }
         devices.push(move device)
     }

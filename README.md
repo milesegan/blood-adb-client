@@ -46,7 +46,7 @@ Connect directly to adbd over TCP or USB:
 
 Direct USB requires the interface to be available. If an ADB server owns it, stop the server (`adb kill-server`) before connecting directly. The `shell-many` command opens several logical channels on one direct connection, with results in command order.
 
-Interactive shells, raw and shell-v2 output, stat/list, file transfers, framebuffer PNG, APK install/uninstall, root/remount/verity, forwarding and reverse forwarding are supported. Host-side forwarding supports arbitrary service endpoints through an ADB server. Direct forwarding uses a localhost TCP listener:
+Interactive shells, binary exec, raw and shell-v2 output, stat/list, file transfers, framebuffer PNG, APK install/uninstall, root/remount/verity, forwarding and reverse forwarding are supported. Host-side forwarding supports arbitrary service endpoints through an ADB server. Direct forwarding uses a localhost TCP listener:
 
 ```sh
 ./adb_cli local forward add tcp:0 tcp:8080
@@ -55,7 +55,9 @@ Interactive shells, raw and shell-v2 output, stat/list, file transfers, framebuf
 ./adb_cli tcp 192.0.2.10:5555 reverse add tcp:8080 tcp:8000
 ```
 
-Direct forwarding commands run in the foreground. Stop the owning process to end its listener. The emulator console is independent of the ADB server:
+`exec` uses shell v2 on devices that advertise it, which keeps the output channel open after stdin EOF. Legacy exec uses the original service and ends the direct logical channel upon stdin EOF.
+
+Direct forwarding commands run in the foreground. Stop the owning process to end its listener. If a reverse rule persists on a directly connected device after interruption, use `reverse remove` to clear it. The emulator console is independent of the ADB server:
 
 ```sh
 ./adb_cli emu -s emulator-5554 avd-grpc-port
