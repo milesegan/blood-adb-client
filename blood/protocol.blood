@@ -1,0 +1,102 @@
+namespace adb.client
+
+/// Errors reported by the ADB wire protocols or invalid client arguments.
+@derive(Show, Eq)
+pub enum Error {
+    Protocol { message: str }
+    Remote { message: str }
+    Invalid { message: str }
+    Unsupported { message: str }
+}
+
+priv const MAX_FRAME: u64 = 65535
+priv const MAX_CHUNK: u64 = 65536
+
+/// The smart socket protocol prefixes a command with four ASCII hex digits.
+pub fn request_frame(command: str) -> std.bytes.Bytes fails { Error } {
+    if command.is_empty() || command.len() > MAX_FRAME {
+        fail .Invalid { message: "ADB command must contain 1..65535 bytes" }
+    }
+    let frame = std.bytes.Bytes.with_capacity(command.len() + 4)
+    frame.push_hex(command.len(), 4, .Lower)
+    frame.push_str(command)
+    frame
+}
+
+pub fn hex_length(bytes: [u8]) -> u64 fails { Error } {
+    if bytes.len() != 4 { fail .Protocol { message: "invalid ADB length field" } }
+    let n: u64 = 0
+    for c in bytes {
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else {
+            fail .Protocol { message: "invalid hexadecimal ADB length" }
+        }
+        n = n * 16 + digit.to_u64()
+    }
+    n
+}
+
+/// Read exactly n bytes, including when TCP segments split a field.
+priv fn read_exact(fd: std.os.Fd, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        if std.sys.Net.recv_upto(fd, mut out, n - out.len())? == 0 {
+            fail .Protocol { message: "unexpected EOF from ADB" }
+        }
+    }
+    out
+}
+
+priv fn read_prefixed(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let header = read_exact(fd, 4)?
+    read_exact(fd, hex_length(header)?)?
+}
+
+priv fn read_status(fd: std.os.Fd) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let status = read_exact(fd, 4)?
+    if status.view_of() == b"OKAY" { return }
+    if status.view_of() == b"FAIL" {
+        let detail = read_prefixed(fd)?
+        fail .Remote { message: std.text.from_utf8_lossy(detail) }
+    }
+    fail .Protocol { message: "invalid ADB response status" }
+}
+
+priv fn send_request(fd: std.os.Fd, command: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let frame = request_frame(command)?
+    std.sys.Net.send(fd, frame)?
+    read_status(fd)?
+}
+
+priv fn read_until_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut output, MAX_CHUNK)? > 0 {}
+    output
+}
+
+priv fn copy_to_stream(mut fd: Stream, source: std.os.Fd) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    while std.sys.Fs.read_some(source, mut chunk)? > 0 {
+        fd.send(chunk)?
+        chunk.clear()
+    }
+}
+
+/// Parse a numeric ADB server address, including bracketed IPv6.
+pub fn parse_address(text: str) -> std.sys.SocketAddr fails { Error } {
+    let host = ""
+    let port = ""
+    if text.starts_with("[") {
+        let end = text.find("]:") catch { NotFound => fail .Invalid { message: "expected [IPv6]:port" } }
+        host = text[1..end]
+        port = text[end + 2..text.len()]
+    } else {
+        let colon = text.find(":") catch { NotFound => fail .Invalid { message: "expected host:port" } }
+        host = text[0..colon]
+        port = text[colon + 1..text.len()]
+    }
+    let n = std.num.parse_u64(port) catch { std.Malformed { .. } | std.Overflow => fail .Invalid { message: "invalid port" } }
+    if n == 0 || n > 65535 { fail .Invalid { message: "port out of range" } }
+    if host == "localhost" { return std.sys.SocketAddr.localhost(n.to_u16()) }
+    let ip = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => fail .Invalid { message: "invalid numeric IP address" } }
+    std.sys.SocketAddr.from_ip(ip, n.to_u16())
+}

@@ -1,0 +1,167 @@
+namespace adb.client
+
+/// ADB device-protocol commands are packed as four little-endian ASCII bytes.
+pub const CNXN: u32 = 0x4e584e43
+pub const AUTH: u32 = 0x48545541
+pub const STLS: u32 = 0x534c5453
+pub const OPEN: u32 = 0x4e45504f
+pub const OKAY: u32 = 0x59414b4f
+pub const WRTE: u32 = 0x45545257
+pub const CLSE: u32 = 0x45534c43
+pub const MAX_MESSAGE: u64 = 1048576
+
+@derive(Copy, Eq, Show)
+pub struct MessageHeader {
+    command: u32
+    arg0: u32
+    arg1: u32
+    length: u32
+    checksum: u32
+    magic: u32
+}
+
+pub struct Message {
+    header: MessageHeader
+    payload: std.bytes.Bytes
+}
+
+pub fn checksum(bytes: [u8]) -> u32 {
+    let sum: u32 = 0
+    for byte in bytes { sum += byte.to_u32() }
+    sum
+}
+
+pub fn message_frame(command: u32, arg0: u32, arg1: u32, payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    if payload.len() > MAX_MESSAGE { fail .Invalid { message: "ADB message payload too large" } }
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 24)
+    frame.push_u32_le(command)
+    frame.push_u32_le(arg0)
+    frame.push_u32_le(arg1)
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_u32_le(checksum(payload))
+    frame.push_u32_le(command ^ 0xffffffff)
+    frame.push_bytes(payload)
+    frame
+}
+
+pub fn parse_message_header(data: [u8]) -> MessageHeader fails { Error } {
+    if data.len() != 24 { fail .Protocol { message: "invalid ADB message header length" } }
+    let header = MessageHeader {
+        command: std.bytes.load_u32_le(data, 0), arg0: std.bytes.load_u32_le(data, 4),
+        arg1: std.bytes.load_u32_le(data, 8), length: std.bytes.load_u32_le(data, 12),
+        checksum: std.bytes.load_u32_le(data, 16), magic: std.bytes.load_u32_le(data, 20)
+    }
+    if header.magic != (header.command ^ 0xffffffff) || header.length.to_u64() > MAX_MESSAGE {
+        fail .Protocol { message: "invalid ADB message magic or length" }
+    }
+    if header.command != CNXN && header.command != AUTH && header.command != STLS && header.command != OPEN && header.command != OKAY && header.command != WRTE && header.command != CLSE {
+        fail .Protocol { message: "unknown ADB message command" }
+    }
+    header
+}
+
+priv fn send_message(fd: std.os.Fd, command: u32, arg0: u32, arg1: u32, payload: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    std.sys.Net.send(fd, message_frame(command, arg0, arg1, payload)?)?
+}
+
+priv fn read_message(fd: std.os.Fd) -> Message needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let header = parse_message_header(read_exact(fd, 24)?)?
+    let payload = read_exact(fd, header.length.to_u64())?
+    // Modern adbd can omit the payload checksum, even though older peers require it.
+    if header.checksum != 0 && header.checksum != checksum(payload) { fail .Protocol { message: "ADB message checksum mismatch" } }
+    Message { header, payload }
+}
+
+@derive(Copy)
+priv struct Peer {
+    remote: u32
+    max_payload: u64
+}
+
+/// Bidirectional byte stream over either a server-proxy TCP socket or a direct ADB channel.
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv peer: Option<Peer> = .None
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv closed: bool = false
+}
+
+priv fn socket_stream(move fd: std.os.Fd) -> Stream {
+    Stream { fd: move fd }
+}
+
+priv fn Stream.accept_message(mut s: Stream, peer: Peer) -> bool needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let msg = read_message(s.fd)?
+    let h = msg.header
+    if h.arg0 != peer.remote || h.arg1 != 1 { fail .Protocol { message: "message belongs to an unexpected ADB channel" } }
+    match h.command {
+        OKAY => true
+        WRTE => {
+            if s.pending.len() + msg.payload.len() > 16 * MAX_MESSAGE { fail .Protocol { message: "direct stream input queue exceeded limit" } }
+            s.pending.push_bytes(msg.payload)
+            send_message(s.fd, OKAY, 1, peer.remote, b"")?
+            false
+        }
+        CLSE => {
+            s.closed = true
+            send_message(s.fd, CLSE, 1, peer.remote, b"")?
+            false
+        }
+        _ => fail .Protocol { message: "unexpected direct stream command" }
+    }
+}
+
+pub fn Stream.send(mut s: Stream, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if s.closed { fail .Protocol { message: "stream is closed" } }
+    if s.peer is .Some(peer) {
+        let at: u64 = 0
+        while at < data.len() {
+            let len = std.num.min(data.len() - at, peer.max_payload)
+            send_message(s.fd, WRTE, 1, peer.remote, data[at..at + len])?
+            while !s.accept_message(peer)? {
+                if s.closed { fail .Protocol { message: "direct stream closed before write acknowledgement" } }
+            }
+            at += len
+        }
+    } else {
+        std.sys.Net.send(s.fd, data)?
+    }
+}
+
+pub fn Stream.recv_upto(mut s: Stream, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if max == 0 { return 0 }
+    if s.peer is .Some(peer) {
+        while s.pending.is_empty() && !s.closed { let _ = s.accept_message(peer)? }
+        let count = std.num.min(max, s.pending.len())
+        into.push_bytes(s.pending.view_of()[0..count])
+        s.pending.consume(count)
+        count
+    } else {
+        std.sys.Net.recv_upto(s.fd, mut into, max)?
+    }
+}
+
+pub fn Stream.read_exact(mut s: Stream, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    while bytes.len() < n {
+        if s.recv_upto(mut bytes, n - bytes.len())? == 0 { fail .Protocol { message: "unexpected EOF from ADB" } }
+    }
+    bytes
+}
+
+pub fn Stream.read_until_eof(mut s: Stream) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while s.recv_upto(mut bytes, MAX_CHUNK)? > 0 {}
+    bytes
+}
+
+pub fn Stream.shutdown_write(mut s: Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if s.peer.is_some() { fail .Unsupported { message: "direct ADB channels do not expose TCP half-close" } }
+    std.sys.Net.shutdown_write(s.fd)?
+}
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
+    let Stream { fd, peer, pending: _, closed } = move s
+    if !closed && peer is .Some(p) { let _: Option<()> = try send_message(fd, CLSE, 1, p.remote, b"") }
+    std.sys.Net.close_quiet(move fd)
+}

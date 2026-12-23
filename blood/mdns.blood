@@ -1,0 +1,169 @@
+namespace adb.client
+
+priv const ADB_SERVICE: str = "_adb-tls-connect._tcp.local"
+
+@derive(Show, Eq)
+pub struct DiscoveredDevice {
+    fullname: str
+    host: str
+    port: u16
+    addresses: Vec<str>
+}
+
+@derive(Show, Eq)
+pub enum MdnsRecord {
+    Ptr { name: str, instance: str }
+    Srv { name: str, target: str, port: u16 }
+    Address { name: str, address: str }
+}
+
+/// Decode a DNS name, including compression pointers, with bounded traversal.
+priv fn dns_name(data: [u8], mut at: u64) -> str fails { Error } {
+    let cursor = at
+    let jumped = false
+    let labels: Vec<str> = []
+    let total: u64 = 0
+    for _ in 0..128 {
+        if cursor >= data.len() { fail .Protocol { message: "truncated DNS name" } }
+        let length = data[cursor].to_u64()
+        if length == 0 {
+            if !jumped { at = cursor + 1 }
+            return std.text.join(labels, ".")
+        }
+        if (length & 192) == 192 {
+            if cursor + 1 >= data.len() { fail .Protocol { message: "truncated DNS pointer" } }
+            let target = ((length & 63) << 8) | data[cursor + 1].to_u64()
+            if target >= cursor { fail .Protocol { message: "invalid DNS compression pointer" } }
+            if !jumped { at = cursor + 2; jumped = true }
+            cursor = target
+            continue
+        }
+        if length > 63 || length > data.len() - cursor - 1 { fail .Protocol { message: "invalid DNS label" } }
+        total += length + 1
+        if total > 255 { fail .Protocol { message: "DNS name too long" } }
+        labels.push(std.text.from_utf8_lossy(data[cursor + 1..cursor + 1 + length]))
+        cursor += length + 1
+    }
+    fail .Protocol { message: "DNS name exceeded compression limit" }
+}
+
+pub fn mdns_query() -> std.bytes.Bytes {
+    let query = std.bytes.Bytes.new()
+    query.push_bytes(b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+    for label in ADB_SERVICE.split(".") {
+        query.push_byte(label.len().to_u8())
+        query.push_str(label)
+    }
+    query.push_byte(0)
+    query.push_u16_be(12)
+    query.push_u16_be(0x8001)
+    query
+}
+
+pub fn mdns_records(bytes: [u8]) -> Vec<MdnsRecord> fails { Error } {
+    if bytes.len() < 12 { fail .Protocol { message: "truncated DNS header" } }
+    let flags = std.bytes.load_u16_be(bytes, 2)
+    if (flags & 0x8000) == 0 { return [] }
+    let questions = std.bytes.load_u16_be(bytes, 4).to_u64()
+    let count = std.bytes.load_u16_be(bytes, 6).to_u64() + std.bytes.load_u16_be(bytes, 8).to_u64() + std.bytes.load_u16_be(bytes, 10).to_u64()
+    let at: u64 = 12
+    for _ in 0..questions {
+        let _ = dns_name(bytes, mut at)?
+        if bytes.len() - at < 4 { fail .Protocol { message: "truncated DNS question" } }
+        at += 4
+    }
+    let records: Vec<MdnsRecord> = []
+    for _ in 0..count {
+        let name = dns_name(bytes, mut at)?
+        if bytes.len() - at < 10 { fail .Protocol { message: "truncated DNS record" } }
+        let kind = std.bytes.load_u16_be(bytes, at)
+        let class = std.bytes.load_u16_be(bytes, at + 2) & 0x7fff
+        let ttl = std.bytes.load_u32_be(bytes, at + 4)
+        let len = std.bytes.load_u16_be(bytes, at + 8).to_u64()
+        at += 10
+        if len > bytes.len() - at { fail .Protocol { message: "truncated DNS record data" } }
+        let end = at + len
+        if class == 1 && ttl != 0 {
+            match kind {
+                12 => {
+                    let instance = dns_name(bytes, mut at)?
+                    if at != end { fail .Protocol { message: "invalid DNS PTR data" } }
+                    records.push(.Ptr { name, instance })
+                }
+                33 => {
+                    if len < 7 { fail .Protocol { message: "invalid DNS SRV record" } }
+                    let port = std.bytes.load_u16_be(bytes, at + 4)
+                    at += 6
+                    let target = dns_name(bytes, mut at)?
+                    if at != end { fail .Protocol { message: "invalid DNS SRV target" } }
+                    records.push(.Srv { name, target, port })
+                }
+                1 => if len == 4 {
+                    let ip = std.sys.Ipv4Addr.from_octets([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                    records.push(.Address { name, address: ip.text() })
+                }
+                28 => if len == 16 {
+                    let octets: [u8; 16] = [0; 16]
+                    for i in 0..16 { octets[i] = bytes[at + i] }
+                    records.push(.Address { name, address: std.sys.Ipv6Addr.from_octets(octets).text() })
+                }
+                _ => {}
+            }
+        }
+        at = end
+    }
+    records
+}
+
+pub fn mdns_resolve(records: Vec<MdnsRecord>) -> Vec<DiscoveredDevice> {
+    let instances = Set.new<str>()
+    for record in records {
+        if record is .Ptr { name, instance } {
+            if std.text.ascii_lower_str(name) == ADB_SERVICE { let _ = instances.insert(instance.clone()) }
+        }
+    }
+    let result: Vec<DiscoveredDevice> = []
+    for record in records {
+        if record is .Srv { name, target, port } {
+            if !instances.contains(name) || port == 0 || result.any({ d => d.fullname == name }) { continue }
+            let addresses: Vec<str> = []
+            for other in records {
+                if other is .Address { name: host, address } {
+                    if host == target && !addresses.contains(address) { addresses.push(address.clone()) }
+                }
+            }
+            if !addresses.is_empty() {
+                result.push(DiscoveredDevice { fullname: name.clone(), host: target.clone(), port, addresses })
+            }
+        }
+    }
+    result
+}
+
+/// Issue an IPv4 multicast DNS PTR query with a unicast-response request.
+/// Accumulate answers for a bounded duration, then resolve instance addresses.
+pub fn discover_mdns(milliseconds: u64) -> Vec<DiscoveredDevice> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    if milliseconds == 0 || milliseconds > 60000 { fail .Invalid { message: "mDNS timeout must be 1..60000 ms" } }
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?
+    let destination = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]), 5353)
+    let _ = std.sys.Net.send_to(fd, destination, mdns_query())?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let until = std.sys.Clock.now() + milliseconds * 1000000
+    let events: Vec<std.sys.PollEvent> = []
+    let records: Vec<MdnsRecord> = []
+    while std.sys.Clock.now() < until {
+        events.clear()
+        let remaining = until - std.num.min(until, std.sys.Clock.now())
+        if std.sys.Poll.wait(mut poller, mut events, .Some(remaining))? == 0 { break }
+        let packet = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(fd, mut packet, 65535)?
+        if (try mdns_records(packet)) is .Ok(parsed) {
+            for rec in move parsed { if !records.contains(rec) { records.push(move rec) } }
+        }
+    }
+    mdns_resolve(records)
+}

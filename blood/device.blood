@@ -1,0 +1,202 @@
+namespace adb.client
+
+pub struct Device {
+    server: Server
+    selector: Selector = .Any
+}
+
+pub fn Device.autodetect(server: Server) -> Device { Device { server } }
+pub fn Device.serial(server: Server, serial: str) -> Device {
+    Device { server, selector: .Serial(serial.clone()) }
+}
+pub fn Device.transport_id(server: Server, id: u32) -> Device {
+    Device { server, selector: .TransportId(id) }
+}
+
+pub fn Selector.service(s: Selector) -> str {
+    match s {
+        .Any => "host:transport-any"
+        .Serial(value) => "host:transport:$value"
+        .TransportId(value) => "host:transport-id:$value"
+    }
+}
+
+/// Transfer ownership of a connected socket to the caller. The caller must close it.
+pub fn Device.open(d: Device, service_name: str) -> Stream needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.server.connect()?
+    errdefer std.sys.Net.close_quiet(move fd)
+    send_request(fd, d.selector.service())?
+    send_request(fd, service_name)?
+    socket_stream(move fd)
+}
+
+pub fn Device.features(d: Device) -> Vec<str> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("host:features")?
+    defer fd.close()
+    std.text.from_utf8_lossy(fd.read_exact(hex_length(fd.read_exact(4)?)?)?).split(",").filter { x => !x.is_empty() }
+}
+
+pub fn Device.service_bytes(d: Device, service_name: str) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open(service_name)?
+    defer fd.close()
+    fd.read_until_eof()?
+}
+
+pub fn Device.service_text(d: Device, service_name: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    std.text.from_utf8_lossy(d.service_bytes(service_name)?)
+}
+
+pub struct ShellResult {
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    status: Option<u8>
+    merged: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Shell v2 multiplexes stdout, stderr and a one-byte exit status.
+priv fn decode_shell(mut fd: Stream) -> ShellResult needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let result = ShellResult { stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new(), status: .None }
+    loop {
+        let first = std.bytes.Bytes.new()
+        let count = fd.recv_upto(mut first, 5)?
+        if count == 0 { break }
+        if count < 5 { first.push_bytes(fd.read_exact(5 - count)?) }
+        let header = first.view_of()
+        let channel = header[0]
+        let remaining = std.bytes.load_u32_le(header, 1).to_u64()
+        if channel == 3 {
+            if remaining != 1 { fail .Protocol { message: "invalid shell exit packet" } }
+            let code = fd.read_exact(1)?
+            result.status = .Some(code.view_of()[0])
+            break
+        }
+        if channel != 1 && channel != 2 { fail .Protocol { message: "unknown shell output channel" } }
+        let size = remaining
+        while size > 0 {
+            let n = std.num.min(size, MAX_CHUNK)
+            let chunk = fd.read_exact(n)?
+            result.merged.push_bytes(chunk)
+            if channel == 1 { result.stdout.push_bytes(chunk) } else { result.stderr.push_bytes(chunk) }
+            size -= n
+        }
+    }
+    move result
+}
+
+pub fn Device.shell(d: Device, command: str) -> ShellResult needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let features = d.features()?
+    if features.contains("shell_v2") {
+        let fd = d.open("shell,v2,raw:$command")?
+        defer fd.close()
+        decode_shell(mut fd)?
+    } else {
+        ShellResult { stdout: d.service_bytes("shell:$command")?, stderr: std.bytes.Bytes.new(), status: .None }
+    }
+}
+
+/// Run an exec service with a complete binary input and collect output.
+pub fn Device.exec(d: Device, command: str, input: [u8]) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("exec:$command")?
+    defer fd.close()
+    if !input.is_empty() { fd.send(input)? }
+    fd.shutdown_write()?
+    fd.read_until_eof()?
+}
+
+/// Quote an argument for the Android shell, preserving spaces and apostrophes.
+pub fn shell_quote(value: str) -> str {
+    "'${value.replace("'", "'\\''")}'"
+}
+
+pub fn Device.reboot(d: Device, target: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("reboot:$target")?
+    fd.close()
+}
+
+pub fn Device.root(d: Device) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("root:")? }
+pub fn Device.unroot(d: Device) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("unroot:")? }
+pub fn Device.remount(d: Device) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("remount:")? }
+pub fn Device.verity(d: Device, enable: bool) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    d.service_text(if enable { "enable-verity:" } else { "disable-verity:" })?
+}
+pub fn Device.tcpip(d: Device, port: u16) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("tcpip:$port")? }
+pub fn Device.usb(d: Device) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("usb:")? }
+pub fn Device.reconnect(d: Device) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } { d.service_text("reconnect")? }
+
+priv fn user_arg(user: Option<str>) -> str {
+    match user {
+        .Some(id) => " --user ${shell_quote(id)}"
+        .None => ""
+    }
+}
+
+pub fn Device.install(d: Device, path: str, user: Option<str>) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !path.ends_with(".apk") { fail .Invalid { message: "expected an APK file" } }
+    let source = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let size = std.sys.Fs.stat_fd(source)?.len
+    let fd = d.open("exec:cmd package install${user_arg(user)} -S $size")?
+    defer fd.close()
+    copy_to_stream(mut fd, source)?
+    let reply = std.text.from_utf8_lossy(fd.read_until_eof()?)
+    if reply.trim() != "Success" { fail .Remote { message: reply } }
+}
+
+pub fn Device.uninstall(d: Device, package: str, user: Option<str>) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let reply = d.service_text("exec:cmd package uninstall${user_arg(user)} ${shell_quote(package)}")?
+    if reply.trim() != "Success" { fail .Remote { message: reply } }
+}
+
+pub fn Device.run_activity(d: Device, package: str, activity: str) -> ShellResult needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    d.shell("am start -n ${shell_quote("$package/$activity")}")?
+}
+
+pub fn Device.forward(d: Device, local: str, remote: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("host:forward:$local;$remote")?
+    defer fd.close()
+    if local != "tcp:0" {
+        proxy_forward_reply(mut fd)?
+        return local.clone()
+    }
+    let length = fd.read_exact(4)?
+    if length.view_of() == b"OKAY" { length = fd.read_exact(4)? }
+    if length.view_of() == b"FAIL" {
+        let size = hex_length(fd.read_exact(4)?)?
+        fail .Remote { message: std.text.from_utf8_lossy(fd.read_exact(size)?) }
+    }
+    let port = std.text.from_utf8_lossy(fd.read_exact(hex_length(length)?)?).trim()
+    let parsed = std.num.parse_u64(port) catch { std.Malformed { .. } | std.Overflow => fail .Protocol { message: "invalid allocated port" } }
+    if parsed == 0 || parsed > 65535 { fail .Protocol { message: "invalid allocated port" } }
+    "tcp:$parsed"
+}
+
+pub fn Device.forward_remove(d: Device, local: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("host:killforward:$local")?
+    defer fd.close()
+    proxy_forward_reply(mut fd)?
+}
+pub fn Device.forward_remove_all(d: Device) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("host:killforward-all")?
+    defer fd.close()
+    proxy_forward_reply(mut fd)?
+}
+pub fn Device.reverse(d: Device, remote: str, local: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("reverse:forward:$remote;$local")?
+    defer fd.close()
+    proxy_forward_reply(mut fd)?
+}
+pub fn Device.reverse_remove(d: Device, remote: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("reverse:killforward:$remote")?
+    defer fd.close()
+    proxy_forward_reply(mut fd)?
+}
+pub fn Device.reverse_remove_all(d: Device) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = d.open("reverse:killforward-all")?
+    defer fd.close()
+    proxy_forward_reply(mut fd)?
+}
+
+priv fn proxy_forward_reply(mut fd: Stream) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let reply = fd.read_until_eof()?
+    if !reply.is_empty() { check_reverse_reply(reply)? }
+}

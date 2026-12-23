@@ -1,0 +1,159 @@
+namespace adb.client
+
+/// State for one logical channel on a single direct ADB connection.
+priv struct Channel {
+    remote: u32 = 0
+    awaiting: bool = false
+    closed: bool = false
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Incoming { id: u32, destination: str }
+
+/// Owns one USB/TCP adbd connection and demultiplexes all logical channels.
+/// A client can open multiple services and interleave their sends and receives.
+pub linear struct Multiplexer {
+    priv fd: std.os.Fd
+    priv max_payload: u64
+    priv channels: Vec<Channel> = []
+    priv reverse_targets: Set<str> = Set.new()
+    priv incoming: Vec<Incoming> = []
+}
+
+pub fn DirectDevice.multiplex(d: DirectDevice) -> Multiplexer needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let Connected { fd, max_payload, features: _ } = handshake(d)?
+    Multiplexer { fd: move fd, max_payload }
+}
+
+priv fn Multiplexer.index(m: Multiplexer, id: u32) -> u64 fails { Error } {
+    if id == 0 || id.to_u64() > m.channels.len() { fail .Invalid { message: "invalid ADB channel id" } }
+    id.to_u64() - 1
+}
+
+/// Dispatch one wire message, preserving data for channels other than the one being read.
+pub fn Multiplexer.dispatch(mut m: Multiplexer) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let message = read_message(m.fd)?
+    let header = message.header
+    if header.command == OPEN {
+        let destination = std.text.from_utf8_lossy(message.payload).replace("\0", "")
+        if !m.reverse_targets.contains(destination) || header.arg0 == 0 || m.channels.len() >= 4294967295 {
+            send_message(m.fd, CLSE, 0, header.arg0, b"")?
+            return
+        }
+        m.channels.push(Channel { remote: header.arg0 })
+        m.incoming.push(Incoming { id: m.channels.len().to_u32(), destination })
+        return
+    }
+    let at = m.index(header.arg1)?
+    if m.channels[at].remote == 0 && header.command == OKAY {
+        if header.arg0 == 0 { fail .Protocol { message: "invalid remote channel id" } }
+        m.channels[at].remote = header.arg0
+        m.channels[at].awaiting = false
+        return
+    }
+    if m.channels[at].remote != 0 && header.arg0 != m.channels[at].remote {
+        fail .Protocol { message: "message remote channel does not match" }
+    }
+    match header.command {
+        OKAY => m.channels[at].awaiting = false
+        WRTE => {
+            if m.channels[at].closed || m.channels[at].remote == 0 { fail .Protocol { message: "write to closed ADB channel" } }
+            if m.channels[at].pending.len() + message.payload.len() > 16 * MAX_MESSAGE { fail .Protocol { message: "channel input queue exceeded limit" } }
+            m.channels[at].pending.push_bytes(message.payload)
+            send_message(m.fd, OKAY, header.arg1, header.arg0, b"")?
+        }
+        CLSE => {
+            if !m.channels[at].closed {
+                m.channels[at].closed = true
+                m.channels[at].awaiting = false
+                if header.arg0 != 0 { send_message(m.fd, CLSE, header.arg1, header.arg0, b"")? }
+            }
+        }
+        _ => fail .Protocol { message: "unexpected multiplexed ADB command" }
+    }
+}
+
+pub fn Multiplexer.open(mut m: Multiplexer, service_name: str) -> u32 needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if m.channels.len() >= 4294967295 { fail .Invalid { message: "ADB channel capacity exhausted" } }
+    let name = std.bytes.Bytes.new()
+    name.push_str(service_name)
+    name.push_byte(0)
+    if name.len() > m.max_payload { fail .Invalid { message: "ADB service name too long" } }
+    m.channels.push(Channel {})
+    let id = m.channels.len().to_u32()
+    let at = m.index(id)?
+    send_message(m.fd, OPEN, id, 0, name)?
+    while m.channels[at].remote == 0 && !m.channels[at].closed { m.dispatch()? }
+    if m.channels[at].closed { fail .Remote { message: "adbd did not open service $service_name" } }
+    id
+}
+
+pub fn Multiplexer.send(mut m: Multiplexer, id: u32, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let at = m.index(id)?
+    let position: u64 = 0
+    while position < data.len() {
+        if m.channels[at].closed { fail .Protocol { message: "ADB channel is closed" } }
+        let n = std.num.min(m.max_payload, data.len() - position)
+        m.channels[at].awaiting = true
+        send_message(m.fd, WRTE, id, m.channels[at].remote, data[position..position + n])?
+        while m.channels[at].awaiting { m.dispatch()? }
+        if m.channels[at].closed { fail .Protocol { message: "ADB channel closed before acknowledgement" } }
+        position += n
+    }
+}
+
+pub fn Multiplexer.recv(mut m: Multiplexer, id: u32, mut output: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if max == 0 { return 0 }
+    let at = m.index(id)?
+    while m.channels[at].pending.is_empty() && !m.channels[at].closed { m.dispatch()? }
+    let n = std.num.min(max, m.channels[at].pending.len())
+    output.push_bytes(m.channels[at].pending.view_of()[0..n])
+    m.channels[at].pending.consume(n)
+    n
+}
+
+pub fn Multiplexer.close_channel(mut m: Multiplexer, id: u32) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let at = m.index(id)?
+    if !m.channels[at].closed {
+        m.channels[at].closed = true
+        send_message(m.fd, CLSE, id, m.channels[at].remote, b"")?
+    }
+}
+
+pub fn Multiplexer.close(move m: Multiplexer) needs { std.sys.Net } {
+    let Multiplexer { fd, max_payload: _, channels, reverse_targets: _, incoming: _ } = move m
+    for i in 0..channels.len() {
+        if !channels[i].closed && channels[i].remote != 0 {
+            let _: Option<()> = try send_message(fd, CLSE, (i + 1).to_u32(), channels[i].remote, b"")
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Start all commands on one device before draining their results, preserving input order.
+pub fn DirectDevice.shell_many(d: DirectDevice, commands: Vec<str>) -> Vec<std.bytes.Bytes> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let m = d.multiplex()?
+    defer m.close()
+    let ids: Vec<u32> = []
+    for command in commands { ids.push(m.open("shell:$command")?) }
+    let results: Vec<std.bytes.Bytes> = []
+    for id in ids {
+        let bytes = std.bytes.Bytes.new()
+        while m.recv(id, mut bytes, MAX_CHUNK)? > 0 {}
+        results.push(move bytes)
+    }
+    results
+}
+
+/// Receive a peer-initiated channel for an explicitly registered reverse destination.
+pub fn Multiplexer.next_incoming(mut m: Multiplexer) -> (u32, str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    while m.incoming.is_empty() { m.dispatch()? }
+    let item = m.incoming.pop() catch { NotFound => fail .Protocol { message: "missing incoming channel" } }
+    (item.id, item.destination.clone())
+}
+
+pub fn Multiplexer.accept_incoming(mut m: Multiplexer, id: u32) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let at = m.index(id)?
+    if m.channels[at].closed { fail .Protocol { message: "incoming ADB channel already closed" } }
+    send_message(m.fd, OKAY, id, m.channels[at].remote, b"")?
+}

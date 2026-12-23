@@ -1,0 +1,231 @@
+namespace adb.client
+
+/// Direct connection to an adbd endpoint, with no ADB server proxy.
+@derive(Copy)
+pub enum DirectTarget { Tcp { address: std.sys.SocketAddr }, Usb { vendor: Option<u16>, product: Option<u16> } }
+
+pub struct DirectDevice {
+    target: DirectTarget
+    private_key: Option<str> = .None
+}
+
+pub fn DirectDevice.tcp(address: std.sys.SocketAddr, private_key: Option<str>) -> DirectDevice {
+    DirectDevice { target: .Tcp(address), private_key: private_key.clone() }
+}
+
+pub fn DirectDevice.usb(vendor: Option<u16>, product: Option<u16>, private_key: Option<str>) -> DirectDevice {
+    DirectDevice { target: .Usb { vendor, product }, private_key: private_key.clone() }
+}
+
+priv linear struct Connected {
+    fd: std.os.Fd
+    max_payload: u64
+    features: Vec<str>
+}
+
+/// ADB's legacy RSA authentication signs the 20-byte SHA-1 digest supplied by adbd.
+/// Delegate the private-key operation to OpenSSL rather than implementing RSA locally.
+priv fn sign_token(key: str, token: [u8]) -> std.bytes.Bytes needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    if token.len() != 20 { fail .Protocol { message: "invalid ADB authentication token" } }
+    let command = std.sys.command("openssl")
+    command.args = ["pkeyutl", "-sign", "-inkey", key.clone(), "-pkeyopt", "digest:sha1"]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(command, opts)?
+    let signed = try {
+        child.write_all(token)?
+        child.close_stdin()
+        let result = std.bytes.Bytes.new()
+        while child.read_stdout_some(mut result)? > 0 {}
+        move result
+    }
+    match move signed {
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+        .Ok(signature) => {
+            let exit = child.wait()?
+            if !(exit is .Code(0)) || signature.len() != 256 { fail .Remote { message: "OpenSSL failed to sign the ADB token using a 2048-bit RSA key" } }
+            move signature
+        }
+    }
+}
+
+priv fn android_key(key: str) -> str needs { NativeTransport } fails { Error } {
+    let bytes: [u8; 524] = [0; 524]
+    if NativeTransport.android_public_key(key, mut bytes) != 524 { fail .Remote { message: "could not derive Android RSA public key" } }
+    "${std.enc.base64_str(bytes, .Standard)} adb.client@blood"
+}
+
+priv fn with_private_key<T>(d: DirectDevice, body: (str) -> T fails E) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, E } {
+    if d.private_key is .Some(key) {
+        if std.sys.Fs.exists(key)? { return body(key)? }
+    }
+    let temp = std.fs_ops.TempFile.create("adb-client-key")?
+    defer temp.remove()
+    let cmd = std.sys.command("openssl")
+    cmd.args = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", temp.path()]
+    let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => fail .Remote { message: "OpenSSL could not create an ephemeral ADB identity" }, std.sys.IoError { .. } => fail .Remote { message: "OpenSSL is required for ADB authentication" } }
+    body(temp.path())?
+}
+
+/// USB can retain stream packets from a previous host connection. The handshake
+/// only consumes CNXN, AUTH or STLS messages from the new connection.
+priv fn read_handshake(fd: std.os.Fd) -> Message needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    for _ in 0..128 {
+        let msg = read_message(fd)?
+        if msg.header.command != OKAY && msg.header.command != WRTE && msg.header.command != CLSE { return msg }
+    }
+    fail .Protocol { message: "too many stale ADB stream packets during handshake" }
+}
+
+priv fn authenticate(fd: std.os.Fd, challenge: Message, key: str) -> Message needs { std.sys.Net, std.sys.Process, std.sys.Fs, NativeTransport } fails { Error, std.sys.IoError } {
+    if challenge.header.arg0 != 1 { fail .Protocol { message: "unexpected ADB authentication subtype" } }
+    let signature = sign_token(key, challenge.payload)?
+    send_message(fd, AUTH, 2, 0, signature)?
+    let reply = read_handshake(fd)?
+    if reply.header.command == AUTH {
+        if reply.header.arg0 != 1 { fail .Protocol { message: "unexpected ADB authentication subtype" } }
+        let public_key = std.sys.Fs.read_text("$key.pub") catch {
+            std.Malformed { .. } => fail .Invalid { message: "invalid ADB public key file" }
+            std.sys.IoError { .. } => android_key(key)?
+        }
+        let announcement = std.bytes.Bytes.new()
+        announcement.push_str(public_key.trim())
+        announcement.push_byte(0)
+        send_message(fd, AUTH, 3, 0, announcement)?
+        reply = read_handshake(fd)?
+    }
+    move reply
+}
+
+priv fn handshake(d: DirectDevice) -> Connected needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let fd = match d.target {
+        .Tcp(address) => std.sys.Net.connect(address, .None)?
+        .Usb { vendor, product } => usb_socket(vendor, product)?
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    send_message(fd, CNXN, 0x01000000, MAX_MESSAGE.to_u32(), b"host::adb.client\x00")?
+    let msg = read_handshake(fd)?
+    if msg.header.command == AUTH { msg = with_private_key(d) { key => authenticate(fd, msg, key)? }? }
+    if msg.header.command == STLS {
+        send_message(fd, STLS, 1, 0, b"")?
+        let raw = with_private_key(d) { key => NativeTransport.tls_upgrade(fd.borrow().raw_fd(), key) }?
+        if raw < 0 {
+            fail .Remote { message: if raw == -1100 { "direct TLS requires an OpenSSL runtime" } else if raw == -1101 { "could not load the ADB private key or create its client certificate" } else { "direct ADB TLS handshake failed" } }
+        }
+        std.sys.Net.close_quiet(move fd)
+        fd = std.os.from_raw(raw)
+        msg = read_handshake(fd)?
+    }
+    if msg.header.command != CNXN || msg.header.arg1 == 0 { fail .Protocol { message: "expected ADB CNXN handshake response" } }
+    let banner = std.text.from_utf8_lossy(msg.payload)
+    let features: Vec<str> = []
+    let trimmed = banner.replace("\0", "")
+    let index = trimmed.find("features=") ?? trimmed.len()
+    if index < trimmed.len() {
+        let tail = trimmed[index + 9..trimmed.len()]
+        let end = tail.find(";") ?? tail.len()
+        let list = tail[0..end].clone()
+        features = list.split(",").filter { x => !x.is_empty() }
+    }
+    Connected { fd: move fd, max_payload: std.num.min(MAX_MESSAGE, msg.header.arg1.to_u64()), features }
+}
+
+priv fn open_direct(move connection: Connected, service_name: str) -> Stream needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let Connected { fd, max_payload, features: _ } = move connection
+    errdefer std.sys.Net.close_quiet(move fd)
+    let name = std.bytes.Bytes.new()
+    name.push_str(service_name)
+    name.push_byte(0)
+    if name.len() > max_payload { fail .Invalid { message: "ADB service name too long" } }
+    send_message(fd, OPEN, 1, 0, name)?
+    let reply = read_message(fd)?
+    if reply.header.command != OKAY || reply.header.arg1 != 1 || reply.header.arg0 == 0 {
+        fail .Remote { message: "adbd did not open service $service_name" }
+    }
+    Stream { fd: move fd, peer: .Some(Peer { remote: reply.header.arg0, max_payload }) }
+}
+
+pub fn DirectDevice.open(d: DirectDevice, service_name: str) -> Stream needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    open_direct(handshake(d)?, service_name)?
+}
+
+pub fn DirectDevice.features(d: DirectDevice) -> Vec<str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let Connected { fd, max_payload: _, features } = handshake(d)?
+    std.sys.Net.close_quiet(move fd)
+    move features
+}
+
+pub fn DirectDevice.shell(d: DirectDevice, command: str) -> ShellResult needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let connection = handshake(d)?
+    let v2 = connection.features.contains("shell_v2")
+    let service_name = if v2 { "shell,v2,raw:$command" } else { "shell:$command" }
+    let stream = open_direct(move connection, service_name)?
+    defer stream.close()
+    if v2 { decode_shell(mut stream)? } else {
+        ShellResult { stdout: stream.read_until_eof()?, stderr: std.bytes.Bytes.new(), status: .None }
+    }
+}
+
+pub fn DirectDevice.service_bytes(d: DirectDevice, service_name: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let stream = d.open(service_name)?
+    defer stream.close()
+    stream.read_until_eof()?
+}
+
+pub fn DirectDevice.service_text(d: DirectDevice, service_name: str) -> str needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    std.text.from_utf8_lossy(d.service_bytes(service_name)?)
+}
+
+pub fn DirectDevice.sync(d: DirectDevice) -> SyncSession needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    SyncSession { fd: d.open("sync:")? }
+}
+
+pub fn DirectDevice.stat(d: DirectDevice, path: str) -> FileStat needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.stat(path)?
+}
+
+pub fn DirectDevice.list(d: DirectDevice, path: str) -> Vec<FileEntry> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.list(path)?
+}
+
+pub fn DirectDevice.pull_file(d: DirectDevice, source: str, destination: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.pull_file(source, destination)?
+}
+
+pub fn DirectDevice.push_file(d: DirectDevice, source: str, destination: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.push_file(source, destination)?
+}
+
+pub fn DirectDevice.framebuffer(d: DirectDevice) -> Framebuffer needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let stream = d.open("framebuffer:")?
+    defer stream.close()
+    read_framebuffer(mut stream)?
+}
+
+pub fn DirectDevice.install(d: DirectDevice, path: str, user: Option<str>) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    if !path.ends_with(".apk") { fail .Invalid { message: "expected an APK file" } }
+    let source = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let size = std.sys.Fs.stat_fd(source)?.len
+    let stream = d.open("exec:cmd package install${user_arg(user)} -S $size")?
+    defer stream.close()
+    copy_to_stream(mut stream, source)?
+    let reply = std.text.from_utf8_lossy(stream.read_until_eof()?)
+    if reply.trim() != "Success" { fail .Remote { message: reply } }
+}
+
+pub fn DirectDevice.uninstall(d: DirectDevice, package: str, user: Option<str>) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let reply = d.service_text("exec:cmd package uninstall${user_arg(user)} ${shell_quote(package)}")?
+    if reply.trim() != "Success" { fail .Remote { message: reply } }
+}

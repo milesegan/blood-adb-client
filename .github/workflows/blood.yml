@@ -1,0 +1,29 @@
+name: Blood tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libusb-1.0-0-dev openssl
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test and build
+        run: |
+          blood test
+          blood check
+          blood lint
+          blood build -o adb_cli
+      - name: Protocol integration tests
+        run: |
+          for test in blood/tests/*_integration.py; do
+            python3 "$test" ./adb_cli
+          done

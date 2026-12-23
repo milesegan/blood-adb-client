@@ -1,0 +1,11 @@
+namespace adb.client
+
+test "direct ADB message encoding and validation" {
+    let packet = message_frame(WRTE, 1, 2, b"abc")?
+    let header = parse_message_header(packet.view_of()[0..24])?
+    assert header.command == WRTE && header.arg0 == 1 && header.arg1 == 2
+    assert header.length == 3 && header.checksum == 294
+    assert (header.magic ^ WRTE) == 0xffffffff
+    assert packet.view_of()[24..27] == b"abc"
+    assert (try parse_message_header(b"bad")).is_err()
+}

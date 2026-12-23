@@ -1,0 +1,50 @@
+namespace adb.client
+
+/// Native transport adapters for libusb and the wireless-debugging TLS upgrade.
+pub extern service NativeTransport {
+    fn open(vendor: u32, product: u32) -> i32 = "blood_adb_usb_open"
+    fn list(mut data: [u8]) -> i32 = "blood_adb_usb_list"
+    fn tls_upgrade(socket: i32, key: [u8]) -> i32 = "blood_adb_tls_upgrade"
+    fn android_public_key(key: [u8], mut output: [u8]) -> i32 = "blood_adb_android_public_key"
+}
+
+@derive(Copy, Show, Eq)
+pub struct UsbInfo {
+    vendor: u16
+    product: u16
+}
+
+priv fn usb_error(code: i32) -> Error {
+    match code {
+        -1000 => .Unsupported { message: "USB requires libusb headers at build time and the libusb runtime" }
+        -1001 => .Remote { message: "no matching ADB USB device" }
+        -1002 => .Invalid { message: "multiple matching USB devices; specify vendor and product IDs" }
+        -6 => .Remote { message: "ADB USB interface busy; another ADB client may own it" }
+        _ => .Remote { message: "libusb error $code" }
+    }
+}
+
+pub fn usb_devices() -> Vec<UsbInfo> needs { NativeTransport } fails { Error } {
+    let data = std.bytes.Bytes.new()
+    data.resize(65536, 0)
+    let length = NativeTransport.list(mut data.slice_mut(0, data.len()))
+    if length < 0 { fail usb_error(length) }
+    if length.to_u64() > data.len() { fail .Protocol { message: "invalid USB enumeration response" } }
+    let result: Vec<UsbInfo> = []
+    let text = std.text.from_utf8_lossy(data.view_of()[0..length.to_u64()])
+    for row in text.lines() {
+        if row.len() != 9 { fail .Protocol { message: "invalid USB device identifier" } }
+        let vendor = hex_length(std.bytes.of_str(row[0..4]))?
+        let product = hex_length(std.bytes.of_str(row[5..9]))?
+        result.push(UsbInfo { vendor: vendor.to_u16(), product: product.to_u16() })
+    }
+    result
+}
+
+priv fn usb_socket(vendor: Option<u16>, product: Option<u16>) -> std.os.Fd needs { NativeTransport } fails { Error } {
+    let v = if vendor is .Some(n) { n.to_u32() } else { 0xffffffffu32 }
+    let p = if product is .Some(n) { n.to_u32() } else { 0xffffffffu32 }
+    let raw = NativeTransport.open(v, p)
+    if raw < 0 { fail usb_error(raw) }
+    std.os.from_raw(raw)
+}

@@ -1,0 +1,20 @@
+namespace adb.client
+
+test "device list and transport ids" {
+    let short = parse_devices("a serial\tdevice\nb\toffline\n")?
+    assert short.len() == 2
+    assert short[0].identifier == "a serial"
+    assert short[1].state == "offline"
+    let long = parse_devices("abc  device usb:1-2 product:foo model:bar model spaces device:baz transport_id:58\n")?
+    assert long[0].product == "foo"
+    assert long[0].model == "bar model spaces"
+    assert long[0].transport_id == .Some(58)
+    assert parse_devices("")?.is_empty()
+    assert (try parse_devices("invalid")).is_err()
+}
+
+test "mDNS instance names with spaces" {
+    let services = parse_mdns("adb-DEVICE (2)\t_adb-tls-pairing._tcp\t10.0.0.7:40001\n")?
+    assert services[0].name == "adb-DEVICE (2)"
+    assert services[0].address == "10.0.0.7:40001"
+}

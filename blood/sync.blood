@@ -1,0 +1,187 @@
+namespace adb.client
+
+/// A single sync: stream. After an interrupted request, only closing is legal.
+pub linear struct SyncSession {
+    priv fd: Stream
+    priv usable: bool = true
+}
+
+pub fn Device.sync(d: Device) -> SyncSession needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    SyncSession { fd: d.open("sync:")? }
+}
+
+pub fn sync_frame(id: str, payload: [u8]) -> std.bytes.Bytes fails { Error } {
+    if id.len() != 4 || payload.len() > MAX_CHUNK {
+        fail .Invalid { message: "invalid sync packet" }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    bytes.push_str(id)
+    bytes.push_u32_le(payload.len().to_u32())
+    bytes.push_bytes(payload)
+    bytes
+}
+
+priv fn sync_send(mut fd: Stream, id: str, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    fd.send(sync_frame(id, data)?)?
+}
+
+priv fn sync_error(mut fd: Stream, id: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if id == b"FAIL" {
+        let size = fd.read_exact(4)?
+        let n = std.bytes.load_u32_le(size, 0).to_u64()
+        if n > MAX_CHUNK { fail .Protocol { message: "oversized sync error" } }
+        fail .Remote { message: std.text.from_utf8_lossy(fd.read_exact(n)?) }
+    }
+    fail .Protocol { message: "unexpected sync response ${std.text.from_utf8_lossy(id)}" }
+}
+
+priv fn SyncSession.ensure(s: SyncSession) fails { Error } {
+    if !s.usable { fail .Protocol { message: "sync session has failed or ended" } }
+}
+
+pub fn SyncSession.close(move s: SyncSession) needs { std.sys.Net } {
+    let SyncSession { fd, usable } = move s
+    if usable { let _: Option<()> = try sync_send(mut fd, "QUIT", b"") }
+    fd.close()
+}
+
+@derive(Copy, Show, Eq)
+pub struct FileStat {
+    mode: u32
+    size: u32
+    modified: u32
+}
+
+pub fn file_stat(data: [u8]) -> FileStat fails { Error } {
+    if data.len() != 12 { fail .Protocol { message: "invalid sync stat record" } }
+    FileStat { mode: std.bytes.load_u32_le(data, 0), size: std.bytes.load_u32_le(data, 4), modified: std.bytes.load_u32_le(data, 8) }
+}
+
+pub fn SyncSession.stat(mut s: SyncSession, path: str) -> FileStat needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    s.ensure()?
+    errdefer { s.usable = false }
+    sync_send(mut s.fd, "STAT", path)?
+    let id = s.fd.read_exact(4)?
+    if id.view_of() != b"STAT" { sync_error(mut s.fd, id)? }
+    file_stat(s.fd.read_exact(12)?)?
+}
+
+@derive(Show, Eq)
+pub struct FileEntry {
+    name: str
+    stat: FileStat
+}
+
+pub fn FileEntry.kind(e: FileEntry) -> str {
+    match (e.stat.mode >> 12) & 15 {
+        1 => "fifo"
+        2 => "character device"
+        4 => "directory"
+        6 => "block device"
+        8 => "file"
+        10 => "symlink"
+        12 => "socket"
+        _ => "other"
+    }
+}
+
+pub fn SyncSession.list(mut s: SyncSession, path: str) -> Vec<FileEntry> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    s.ensure()?
+    errdefer { s.usable = false }
+    sync_send(mut s.fd, "LIST", path)?
+    let entries: Vec<FileEntry> = []
+    loop {
+        let id = s.fd.read_exact(4)?
+        if id.view_of() != b"DONE" && id.view_of() != b"DENT" { sync_error(mut s.fd, id)? }
+        let fields = s.fd.read_exact(16)?
+        if id.view_of() == b"DONE" { break }
+        let stat = file_stat(fields.view_of()[0..12])?
+        let n = std.bytes.load_u32_le(fields, 12).to_u64()
+        if n > MAX_CHUNK { fail .Protocol { message: "oversized sync entry name" } }
+        let name = std.text.from_utf8_lossy(s.fd.read_exact(n)?)
+        entries.push(FileEntry { name, stat })
+    }
+    entries
+}
+
+/// Consume data packets and call a writer for each chunk without buffering the file.
+pub fn SyncSession.pull(mut s: SyncSession, path: str, write: ([u8]) -> () fails E) needs { std.sys.Net } fails { Error, std.sys.IoError, E } {
+    s.ensure()?
+    errdefer { s.usable = false }
+    sync_send(mut s.fd, "RECV", path)?
+    loop {
+        let header = s.fd.read_exact(4)?
+        if header.view_of() != b"DATA" && header.view_of() != b"DONE" { sync_error(mut s.fd, header)? }
+        let size = s.fd.read_exact(4)?
+        let len = std.bytes.load_u32_le(size, 0).to_u64()
+        if header.view_of() == b"DONE" { break }
+        if len > MAX_CHUNK { fail .Protocol { message: "oversized sync data packet" } }
+        let chunk = s.fd.read_exact(len)?
+        write(chunk)?
+    }
+}
+
+/// Stream the supplied source fd to the device, using a bounded buffer.
+pub fn SyncSession.push(mut s: SyncSession, source: std.os.Fd, path: str, mode: u32, modified: u32) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    s.ensure()?
+    errdefer { s.usable = false }
+    if path.contains(",") { fail .Invalid { message: "sync SEND path cannot contain a comma" } }
+    sync_send(mut s.fd, "SEND", "$path,$mode")?
+    let chunk = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    while std.sys.Fs.read_some(source, mut chunk)? > 0 {
+        sync_send(mut s.fd, "DATA", chunk)?
+        chunk.clear()
+    }
+    let done = std.bytes.Bytes.new()
+    done.push_str("DONE")
+    done.push_u32_le(modified)
+    s.fd.send(done)?
+    let id = s.fd.read_exact(4)?
+    if id.view_of() != b"OKAY" { sync_error(mut s.fd, id)? }
+    let size = s.fd.read_exact(4)?
+    if std.bytes.load_u32_le(size, 0) != 0 { fail .Protocol { message: "invalid sync completion" } }
+}
+
+pub fn Device.stat(d: Device, path: str) -> FileStat needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.stat(path)?
+}
+
+pub fn Device.list(d: Device, path: str) -> Vec<FileEntry> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.list(path)?
+}
+
+pub fn SyncSession.pull_file(mut s: SyncSession, source: str, destination: str) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let temporary = "$destination.adb-client-part"
+    let output = std.sys.Fs.open(temporary, .CreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(temporary) }
+    {
+        defer std.sys.Fs.close_quiet(move output)
+        s.pull(source) { bytes => std.sys.Fs.write_all(output, bytes)? }?
+    }
+    std.sys.Fs.rename(temporary, destination)?
+}
+
+pub fn SyncSession.push_file(mut s: SyncSession, source: str, destination: str) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    let modified = (stat.modified.ns / 1000000000)
+    let timestamp = if modified < 0 { 0u32 } else { std.num.min(modified.to_u64(), 4294967295).to_u32() }
+    s.push(fd, destination, stat.mode.to_u32(), timestamp)?
+}
+
+pub fn Device.pull_file(d: Device, source: str, destination: str) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.pull_file(source, destination)?
+}
+
+pub fn Device.push_file(d: Device, source: str, destination: str) needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = d.sync()?
+    defer s.close()
+    s.push_file(source, destination)?
+}

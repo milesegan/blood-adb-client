@@ -1,0 +1,9 @@
+Package {
+    name: "adb.client"
+    version: "0.1.0"
+    entry: "adb.client.main"
+    ffi: Ffi {
+        symbols: ["blood_adb_usb_open", "blood_adb_usb_list", "blood_adb_tls_upgrade", "blood_adb_android_public_key"]
+        common: Link { c_sources: ["blood/native/usb.c", "blood/native/tls.c"], c_flags: ["-std=c11"] }
+    }
+}

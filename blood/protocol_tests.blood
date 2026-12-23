@@ -1,0 +1,16 @@
+namespace adb.client
+
+test "smart socket command encoding" {
+    assert request_frame("host:version")?.view_of() == b"000chost:version"
+    assert request_frame("shell:é")?.view_of() == b"0008shell:\xc3\xa9"
+    assert hex_length(b"0aFf")? == 2815
+    assert (try hex_length(b"00g0")).is_err()
+    assert (try request_frame("")).is_err()
+}
+
+test "address parsing" {
+    assert parse_address("127.0.0.1:5037")?.port() == 5037
+    assert parse_address("[::1]:5555")?.is_v6()
+    assert (try parse_address("x:0")).is_err()
+    assert (try parse_address("127.0.0.1:65536")).is_err()
+}

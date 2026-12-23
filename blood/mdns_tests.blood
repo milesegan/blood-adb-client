@@ -1,0 +1,22 @@
+namespace adb.client
+
+test "mDNS query and DNS compression pointer bounds" {
+    let query = mdns_query()
+    assert query.view_of()[0..12] == b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    let at: u64 = 5
+    assert dns_name(b"\x03adb\x00\xc0\x00", mut at)? == "adb"
+    assert at == 7
+    at = 0
+    assert (try dns_name(b"\xc0\x00", mut at)).is_err()
+}
+
+test "mDNS resolved device" {
+    let records: Vec<MdnsRecord> = [
+        .Ptr { name: "_adb-tls-connect._tcp.local", instance: "phone._adb-tls-connect._tcp.local" },
+        .Srv { name: "phone._adb-tls-connect._tcp.local", target: "phone.local", port: 38123 },
+        .Address { name: "phone.local", address: "192.0.2.1" }
+    ]
+    let devices = mdns_resolve(records)
+    assert devices.len() == 1 && devices[0].port == 38123
+    assert devices[0].addresses[0] == "192.0.2.1"
+}

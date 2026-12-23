@@ -1,0 +1,56 @@
+namespace adb.client
+
+/// Android emulator console, separate from the ADB transport.
+pub struct Emulator {
+    address: std.sys.SocketAddr
+    token_path: str
+}
+
+pub fn Emulator.new(serial: str, token_path: str) -> Emulator fails { Error } {
+    if !serial.starts_with("emulator-") { fail .Invalid { message: "expected emulator-PORT serial" } }
+    let port = std.num.parse_u64(serial[9..serial.len()]) catch { std.Malformed { .. } | std.Overflow => fail .Invalid { message: "invalid emulator console port" } }
+    if port == 0 || port > 65535 { fail .Invalid { message: "invalid emulator console port" } }
+    Emulator { address: std.sys.SocketAddr.localhost(port.to_u16()), token_path: token_path.clone() }
+}
+
+priv fn console_response(fd: std.os.Fd) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    let current = std.bytes.Bytes.new()
+    loop {
+        let b = read_exact(fd, 1)?
+        current.push_bytes(b)
+        if current.len() + output.len() > MAX_MESSAGE { fail .Protocol { message: "oversized emulator response" } }
+        if b.view_of()[0] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(current)
+        if line.trim() == "OK" { break }
+        if line.starts_with("KO:") { fail .Remote { message: line.trim() } }
+        output.push_bytes(current)
+        current.clear()
+    }
+    std.text.from_utf8_lossy(output)
+}
+
+priv fn console_send(fd: std.os.Fd, message: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if message.contains("\n") || message.contains("\r") { fail .Invalid { message: "emulator command must be one line" } }
+    std.sys.Net.send(fd, "$message\n")?
+    console_response(fd)?
+}
+
+pub fn Emulator.command(e: Emulator, message: str) -> str needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Net.connect(e.address, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let greeting = console_response(fd)?
+    if greeting.contains("Authentication required") {
+        let token = std.sys.Fs.read_text(e.token_path) catch { std.Malformed { .. } => fail .Invalid { message: "invalid emulator token file" }, std.sys.IoError { .. } => fail .Invalid { message: "emulator token file is unavailable" } }
+        let _ = console_send(fd, "auth ${token.trim()}")?
+    }
+    console_send(fd, message)?
+}
+
+pub fn Emulator.sms(e: Emulator, number: str, content: str) -> str needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } {
+    e.command("sms send $number $content")?
+}
+
+pub fn Emulator.rotate(e: Emulator) -> str needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } { e.command("rotate")? }
+pub fn Emulator.discovery_path(e: Emulator) -> str needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } { e.command("avd discoverypath")? }
+pub fn Emulator.grpc_port(e: Emulator) -> str needs { std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError } { e.command("avd grpc")? }

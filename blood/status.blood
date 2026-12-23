@@ -1,0 +1,72 @@
+namespace adb.client
+
+/// Fields in the adb-server ServerStatus protobuf response.
+@derive(Show, Eq)
+pub struct ServerStatus {
+    usb_backend: u64 = 0
+    usb_backend_forced: bool = false
+    mdns_backend: u64 = 0
+    mdns_backend_forced: bool = false
+    version: str = ""
+    build: str = ""
+    executable_absolute_path: str = ""
+    log_absolute_path: str = ""
+    os: str = ""
+}
+
+priv fn varint(data: [u8], mut at: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    for i in 0..10 {
+        if at >= data.len() { fail .Protocol { message: "truncated protobuf varint" } }
+        let byte = data[at]
+        at += 1
+        if i == 9 && byte > 1 { fail .Protocol { message: "protobuf varint overflow" } }
+        value |= (byte & 127).to_u64() << (i * 7)
+        if byte < 128 { return value }
+    }
+    fail .Protocol { message: "invalid protobuf varint" }
+}
+
+pub fn parse_server_status(bytes: [u8]) -> ServerStatus fails { Error } {
+    let result = ServerStatus {}
+    let at: u64 = 0
+    while at < bytes.len() {
+        let tag = varint(bytes, mut at)?
+        let field = tag >> 3
+        if field == 0 { fail .Protocol { message: "invalid protobuf field" } }
+        match tag & 7 {
+            0 => {
+                let n = varint(bytes, mut at)?
+                match field {
+                    1 => result.usb_backend = n
+                    2 => result.usb_backend_forced = n != 0
+                    3 => result.mdns_backend = n
+                    4 => result.mdns_backend_forced = n != 0
+                    _ => {}
+                }
+            }
+            2 => {
+                let len = varint(bytes, mut at)?
+                if len > bytes.len() - at { fail .Protocol { message: "truncated protobuf field" } }
+                let value = std.text.from_utf8_lossy(bytes[at..at + len])
+                at += len
+                match field {
+                    5 => result.version = move value
+                    6 => result.build = move value
+                    7 => result.executable_absolute_path = move value
+                    8 => result.log_absolute_path = move value
+                    9 => result.os = move value
+                    _ => {}
+                }
+            }
+            1 => { if bytes.len() - at < 8 { fail .Protocol { message: "truncated protobuf fixed64" } }; at += 8 }
+            5 => { if bytes.len() - at < 4 { fail .Protocol { message: "truncated protobuf fixed32" } }; at += 4 }
+            _ => fail .Protocol { message: "unsupported protobuf wire type" }
+        }
+    }
+    result
+}
+
+pub fn Server.status(s: Server) -> ServerStatus needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    parse_server_status(s.request("host:server-status", true)?)?
+}

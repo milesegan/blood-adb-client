@@ -1,0 +1,107 @@
+namespace adb.client
+
+priv fn endpoint_port(endpoint: str, allow_zero: bool) -> u16 fails { Error } {
+    if !endpoint.starts_with("tcp:") { fail .Unsupported { message: "local direct forwards require tcp:PORT endpoints" } }
+    let number = std.num.parse_u64(endpoint[4..endpoint.len()]) catch { std.Malformed { .. } | std.Overflow => fail .Invalid { message: "invalid TCP endpoint" } }
+    if number > 65535 || (number == 0 && !allow_zero) { fail .Invalid { message: "invalid TCP endpoint port" } }
+    number.to_u16()
+}
+
+priv fn relay(mut mux: Multiplexer, id: u32, local: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let at = id.to_u64() - 1
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, mux.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, local.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    loop {
+        while !mux.channels[at].pending.is_empty() {
+            bytes.clear()
+            let _ = mux.recv(id, mut bytes, MAX_CHUNK)?
+            std.sys.Net.send(local, bytes)?
+        }
+        if mux.channels[at].closed { return }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for event in events {
+            if event.token.raw == 1 { mux.dispatch()? }
+            else if event.token.raw == 2 && !mux.channels[at].closed {
+                bytes.clear()
+                if std.sys.Net.recv_upto(local, mut bytes, MAX_CHUNK)? == 0 { return }
+                mux.send(id, bytes)?
+            }
+        }
+    }
+}
+
+priv fn relay_forwarded(mut mux: Multiplexer, client: std.os.Fd, endpoint: str) needs { std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let id = mux.open(endpoint)?
+    defer mux.close_channel(id)?
+    relay(mut mux, id, client)?
+}
+
+/// Listen on IPv4 loopback and relay connections sequentially over a persistent direct connection.
+pub fn DirectDevice.forward(d: DirectDevice, local: str, remote: str, ready: (u16) -> () fails E) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError, E } {
+    let port = endpoint_port(local, true)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let mux = d.multiplex()?
+    defer mux.close()
+    ready(std.sys.Net.local_port(listener)?)?
+    while true {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        relay_forwarded(mut mux, client, remote)?
+    }
+}
+
+priv fn check_reverse_reply(reply: [u8]) fails { Error } {
+    if reply.len() >= 4 && reply[0..4] == b"OKAY" { return }
+    if reply.len() >= 8 && reply[0..4] == b"FAIL" {
+        let len = hex_length(reply[4..8])?
+        if len != reply.len() - 8 { fail .Protocol { message: "invalid reverse-forward reply length" } }
+        fail .Remote { message: std.text.from_utf8_lossy(reply[8..reply.len()]) }
+    }
+    fail .Protocol { message: "invalid reverse-forward reply" }
+}
+
+priv fn reverse_request(mut mux: Multiplexer, name: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let id = mux.open(name)?
+    defer mux.close_channel(id)?
+    let bytes = std.bytes.Bytes.new()
+    while mux.recv(id, mut bytes, MAX_CHUNK)? > 0 {
+        if bytes.len() > MAX_CHUNK { fail .Protocol { message: "oversized reverse-forward reply" } }
+    }
+    check_reverse_reply(bytes)?
+}
+
+/// Install a reverse rule and accept device-initiated channels for its configured host port.
+pub fn DirectDevice.reverse(d: DirectDevice, remote: str, local: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let port = endpoint_port(local, false)?
+    let mux = d.multiplex()?
+    defer mux.close()
+    let _ = mux.reverse_targets.insert(local.clone())
+    reverse_request(mut mux, "reverse:forward:$remote;$local")?
+    while true {
+        let (id, _) = mux.next_incoming()?
+        let client = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move client {
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                defer mux.close_channel(id)?
+                mux.accept_incoming(id)?
+                relay(mut mux, id, fd)?
+            }
+            .Err(_) => mux.close_channel(id)?
+        }
+    }
+}
+
+pub fn DirectDevice.reverse_remove(d: DirectDevice, remote: str) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    check_reverse_reply(d.service_bytes("reverse:killforward:$remote")?)?
+}
+
+pub fn DirectDevice.reverse_remove_all(d: DirectDevice) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    check_reverse_reply(d.service_bytes("reverse:killforward-all")?)?
+}

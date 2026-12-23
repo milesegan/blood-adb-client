@@ -1,0 +1,9 @@
+namespace adb.client
+
+test "sync wire encoding and stat records" {
+    assert sync_frame("DATA", b"abc")?.view_of() == b"DATA\x03\x00\x00\x00abc"
+    assert (try sync_frame("X", b"")).is_err()
+    let stat = file_stat(b"\xed\x81\x00\x00\x04\x00\x00\x00\x2a\x00\x00\x00")?
+    assert stat.mode == 33261 && stat.size == 4 && stat.modified == 42
+    assert FileEntry { name: "x", stat }.kind() == "file"
+}

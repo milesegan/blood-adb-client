@@ -1,0 +1,9 @@
+.blood/
+/adb_cli
+/adb_cli.exe
+/build/
+/dist/
+/blood/native/libusb-local.h
+__pycache__/
+*.egg-info/
+.venv/

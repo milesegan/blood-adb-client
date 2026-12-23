@@ -1,0 +1,187 @@
+namespace adb.client
+
+@derive(Copy)
+pub struct Server {
+    address: std.sys.SocketAddr
+}
+
+pub fn Server.local() -> Server { Server { address: std.sys.SocketAddr.localhost(5037) } }
+
+pub fn Server.at(address: std.sys.SocketAddr) -> Server { Server { address } }
+
+/// Open a dedicated connection for each ADB service.
+pub fn Server.connect(s: Server) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(s.address, .None)?
+}
+
+/// Run a host service with a length-prefixed response, or just its status.
+pub fn Server.request(s: Server, command: str, response: bool) -> std.bytes.Bytes needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = s.connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    send_request(fd, command)?
+    if response { read_prefixed(fd)? } else { std.bytes.Bytes.new() }
+}
+
+pub fn Server.text(s: Server, command: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let result = s.request(command, true)?
+    std.text.from_utf8_lossy(result)
+}
+
+pub fn Server.version(s: Server) -> u64 needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let value = s.request("host:version", true)?
+    hex_length(value)?
+}
+
+pub fn Server.kill(s: Server) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let _ = s.request("host:kill", false)?
+}
+
+/// As in the original client, only starting the server requires an adb binary.
+pub fn Server.start(adb_path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(adb_path)
+    std.sys.arg(mut cmd, "start-server")
+    let _ = std.sys.Process.run(cmd)?
+}
+
+pub fn Server.connect_device(s: Server, address: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let reply = s.text("host:connect:$address")?
+    if !reply.starts_with("connected to") && !reply.starts_with("already connected to") {
+        fail .Remote { message: reply }
+    }
+    reply
+}
+
+pub fn Server.disconnect_device(s: Server, address: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    s.text("host:disconnect:$address")?
+}
+
+pub fn Server.pair(s: Server, address: str, code: str) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let reply = s.text("host:pair:$code:$address")?
+    if !reply.starts_with("Successfully paired to") { fail .Remote { message: reply } }
+    reply
+}
+
+pub fn Server.wait_for(s: Server, transport: str, state: str) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let fd = s.connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    send_request(fd, "host:wait-for-$transport-$state")?
+    read_status(fd)?
+}
+
+pub fn Server.reconnect_offline(s: Server) -> str needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    s.text("host:reconnect-offline")?
+}
+
+@derive(Show, Eq)
+pub struct DeviceInfo {
+    identifier: str
+    state: str
+    usb: str = ""
+    product: str = ""
+    model: str = ""
+    device: str = ""
+    transport_id: Option<u32> = .None
+}
+
+/// Device list rows have a serial followed by a tab or padded whitespace.
+pub fn parse_devices(text: str) -> Vec<DeviceInfo> fails { Error } {
+    let devices: Vec<DeviceInfo> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let sep = line.find("\t") ?? line.find(" ") catch { NotFound => fail .Protocol { message: "invalid device list row: $line" } }
+        if sep == 0 { fail .Protocol { message: "missing device serial" } }
+        let serial = line[0..sep]
+        let rest = line[sep + 1..line.len()].trim()
+        let words = rest.split(" ").filter { x => !x.is_empty() }
+        if words.is_empty() { fail .Protocol { message: "missing device state" } }
+        let device = DeviceInfo { identifier: serial.clone(), state: words[0].clone() }
+        let field: u8 = 0
+        for i in 1..words.len() {
+            let word = words[i]
+            if word.starts_with("usb:") { device.usb = word[4..word.len()].clone(); field = 0 }
+            else if word.starts_with("product:") { device.product = word[8..word.len()].clone(); field = 1 }
+            else if word.starts_with("model:") { device.model = word[6..word.len()].clone(); field = 2 }
+            else if word.starts_with("device:") { device.device = word[7..word.len()].clone(); field = 3 }
+            else if word.starts_with("transport_id:") {
+                field = 0
+                let id = std.num.parse_u64(word[13..word.len()]) catch { std.Malformed { .. } | std.Overflow => fail .Protocol { message: "invalid transport id" } }
+                if id > 4294967295 { fail .Protocol { message: "transport id out of range" } }
+                device.transport_id = .Some(id.to_u32())
+            } else if field == 1 { device.product.push(" $word") }
+            else if field == 2 { device.model.push(" $word") }
+            else if field == 3 { device.device.push(" $word") }
+            else if device.usb.is_empty() && i == 1 { device.usb = word.clone() }
+        }
+        devices.push(move device)
+    }
+    devices
+}
+
+pub fn Server.devices(s: Server, long: bool) -> Vec<DeviceInfo> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    parse_devices(s.text(if long { "host:devices-l" } else { "host:devices" })?)?
+}
+
+/// Receive complete device snapshots until the tracking connection is closed.
+pub fn Server.track(s: Server, visit: (Vec<DeviceInfo>) -> () fails E) needs { std.sys.Net } fails { Error, std.sys.IoError, E } {
+    let fd = s.connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    send_request(fd, "host:track-devices")?
+    loop {
+        let first = std.bytes.Bytes.new()
+        let count = std.sys.Net.recv_upto(fd, mut first, 4)?
+        if count == 0 { break }
+        if count < 4 { first.push_bytes(read_exact(fd, 4 - count)?) }
+        let payload = read_exact(fd, hex_length(first)?)?
+        visit(parse_devices(std.text.from_utf8_lossy(payload))?)?
+    }
+}
+
+@derive(Show, Eq)
+pub struct MdnsService {
+    name: str
+    kind: str
+    address: str
+}
+
+pub fn parse_mdns(text: str) -> Vec<MdnsService> fails { Error } {
+    let result: Vec<MdnsService> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 3 { fail .Protocol { message: "invalid mDNS service row: $line" } }
+        result.push(MdnsService { name: parts[0].clone(), kind: parts[1].clone(), address: parts[2].clone() })
+    }
+    result
+}
+
+pub fn Server.mdns_services(s: Server) -> Vec<MdnsService> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    parse_mdns(s.text("host:mdns:services")?)?
+}
+
+pub fn Server.mdns_check(s: Server) -> bool needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    s.text("host:mdns:check")?.starts_with("mdns daemon version")
+}
+
+@derive(Show, Eq)
+pub enum Selector { Any, Serial { value: str }, TransportId { value: u32 } }
+
+/// Find exactly one connected device using the server's current device list.
+pub fn Server.get_device(s: Server) -> Device needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let devices = s.devices(false)?
+    if devices.len() != 1 { fail .Remote { message: "expected one connected device; found ${devices.len()}" } }
+    Device.serial(s, devices[0].identifier)
+}
+
+pub fn Server.get_device_by_name(s: Server, name: str) -> Device needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let matches = s.devices(false)?.filter { d => d.identifier == name }
+    if matches.len() != 1 { fail .Remote { message: "could not uniquely identify device $name" } }
+    Device.serial(s, name)
+}
+
+pub fn Server.get_device_by_transport_id(s: Server, id: u32) -> Device needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let matches = s.devices(true)?.filter { d => d.transport_id == .Some(id) }
+    if matches.len() != 1 { fail .Remote { message: "could not identify transport id $id" } }
+    Device.transport_id(s, id)
+}

@@ -1,0 +1,8 @@
+namespace adb.client
+
+test "selection and shell argument quoting" {
+    assert Selector.Any.service() == "host:transport-any"
+    assert Selector.Serial("abc").service() == "host:transport:abc"
+    assert Selector.TransportId(42).service() == "host:transport-id:42"
+    assert shell_quote("don't") == "'don'\\''t'"
+}

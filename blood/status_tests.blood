@@ -1,0 +1,16 @@
+namespace adb.client
+
+test "server status protobuf" {
+    let status = parse_server_status(b"\x08\x02\x10\x01\x18\x01\x2a\x04test\x4a\x03mac")?
+    assert status.usb_backend == 2 && status.usb_backend_forced
+    assert status.mdns_backend == 1 && status.version == "test" && status.os == "mac"
+    assert (try parse_server_status(b"\x2a\x09bad")).is_err()
+}
+
+test "framebuffer PNG and channel order" {
+    let f = Framebuffer { info: FramebufferInfo { width: 1, height: 1, bits_per_pixel: 32, size: 4, red_offset: 0, red_length: 8, blue_offset: 16, blue_length: 8, green_offset: 8, green_length: 8, alpha_offset: 24, alpha_length: 8 }, pixels: std.bytes.Bytes.new() }
+    f.pixels.push_bytes(b"\xff\x00\x00\xff")
+    let png = f.png()?
+    assert png.view_of()[0..8] == b"\x89PNG\r\n\x1a\n"
+    assert png.view_of()[12..16] == b"IHDR"
+}

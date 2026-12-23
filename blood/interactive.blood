@@ -1,0 +1,109 @@
+namespace adb.client
+
+priv fn send_shell_input(mut stream: Stream, channel: u8, data: [u8]) needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(data.len() + 5)
+    frame.push_byte(channel)
+    frame.push_u32_le(data.len().to_u32())
+    frame.push_bytes(data)
+    stream.send(frame)?
+}
+
+/// Read and display one shell v2 packet (or a raw block for legacy shell).
+/// A returned status ends the interactive loop.
+priv fn show_shell_packet(mut stream: Stream, v2: bool) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if !v2 {
+        if stream.recv_upto(mut bytes, MAX_CHUNK)? == 0 { return .Some(0) }
+        std.sys.Stdio.write_out(bytes)?
+        return .None
+    }
+    let n = stream.recv_upto(mut bytes, 5)?
+    if n == 0 { return .Some(0) }
+    if n < 5 { bytes.push_bytes(stream.read_exact(5 - n)?) }
+    let channel = bytes.view_of()[0]
+    let size = std.bytes.load_u32_le(bytes, 1).to_u64()
+    if channel == 3 {
+        if size != 1 { fail .Protocol { message: "invalid shell exit packet" } }
+        return .Some(stream.read_exact(1)?.view_of()[0])
+    }
+    if channel != 1 && channel != 2 { fail .Protocol { message: "invalid shell output channel" } }
+    let remaining = size
+    while remaining > 0 {
+        let count = std.num.min(MAX_CHUNK, remaining)
+        let chunk = stream.read_exact(count)?
+        if channel == 1 { std.sys.Stdio.write_out(chunk)? } else { std.sys.Stdio.write_err_bytes(chunk)? }
+        remaining -= count
+    }
+    .None
+}
+
+priv fn interactive_loop(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let input_token = std.sys.Token { raw: 1 }
+    let socket_token = std.sys.Token { raw: 2 }
+    std.sys.Poll.register(mut poller, 0, input_token, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, stream.fd.borrow(), socket_token, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    let stdin_open = true
+    loop {
+        if !stream.pending.is_empty() {
+            if show_shell_packet(mut stream, v2)? is .Some(code) { return code }
+            continue
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for event in events {
+            if event.token.raw == socket_token.raw {
+                if show_shell_packet(mut stream, v2)? is .Some(code) { return code }
+            } else if event.token.raw == input_token.raw && stdin_open {
+                input.clear()
+                let received = std.sys.Stdio.read_in(mut input)?
+                if received == 0 {
+                    stdin_open = false
+                    std.sys.Poll.deregister(mut poller, 0)?
+                    if v2 { send_shell_input(mut stream, 4, b"")? }
+                    else if stream.peer.is_none() { stream.shutdown_write()? }
+                    else { return 0 }
+                } else if v2 {
+                    send_shell_input(mut stream, 0, input)?
+                } else {
+                    stream.send(input)?
+                }
+            }
+        }
+    }
+}
+
+priv fn interactive(mut stream: Stream, v2: bool) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) {
+        let tty = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move tty)
+        let saved = std.sys.Tty.raw_mode(tty)?
+        defer std.sys.Tty.restore(tty, saved)?
+        if v2 {
+            let size = std.sys.Tty.winsize(tty)?
+            let message = std.bytes.Bytes.new()
+            message.push_str("${size.rows}x${size.cols},${size.x_pixels}x${size.y_pixels}")
+            message.push_byte(0)
+            send_shell_input(mut stream, 5, message)?
+        }
+        interactive_loop(mut stream, v2)?
+    } else { interactive_loop(mut stream, v2)? }
+}
+
+pub fn Device.interactive_shell(d: Device) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let v2 = d.features()?.contains("shell_v2")
+    let stream = d.open(if v2 { "shell,v2,pty:" } else { "shell:" })?
+    defer stream.close()
+    interactive(mut stream, v2)?
+}
+
+pub fn DirectDevice.interactive_shell(d: DirectDevice) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let connection = handshake(d)?
+    let v2 = connection.features.contains("shell_v2")
+    let stream = open_direct(move connection, if v2 { "shell,v2,pty:" } else { "shell:" })?
+    defer stream.close()
+    interactive(mut stream, v2)?
+}

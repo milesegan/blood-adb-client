@@ -1,0 +1,401 @@
+namespace adb.client
+
+priv const HELP: str = """
+adb_cli (Blood port)
+Usage:
+  adb_cli host [-a ADDRESS] COMMAND
+  adb_cli local [-a ADDRESS] [-s SERIAL | -t ID] COMMAND
+  adb_cli tcp ADDRESS [-k PRIVATE_KEY] COMMAND
+  adb_cli emu -s emulator-PORT COMMAND
+  adb_cli usb [-v VID -p PID] [-k PRIVATE_KEY] COMMAND | -l
+  adb_cli mdns [TIMEOUT_MS]
+
+Host commands: start, version, kill, devices [-l], track-devices, connect ADDRESS,
+  disconnect ADDRESS, pair ADDRESS CODE, mdns check|services, server-status,
+  wait-for-device [-t any|usb|local], reconnect-offline
+Local commands: shell COMMAND, exec COMMAND, push SOURCE DEST, pull SOURCE DEST,
+  stat PATH, stat-extended PATH, list PATH, run -p PACKAGE -a ACTIVITY, reboot [TARGET],
+  install [-u USER] APK, uninstall [-u USER] PACKAGE, framebuffer PNG,
+  host-features, logcat [FILE], root, unroot, remount, enable-verity, disable-verity,
+  tcpip PORT, usb, reconnect, forward add|remove|remove-all,
+  reverse add|remove|remove-all
+Direct commands additionally support shell-many COMMAND... and USB enumeration.
+"""
+
+priv fn argument(args: Vec<str>, i: u64, description: str) -> str fails { Error } {
+    if i >= args.len() { fail .Invalid { message: "missing $description" } }
+    args[i].clone()
+}
+
+priv fn number(value: str) -> u64 fails { Error } {
+    std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow => fail .Invalid { message: "invalid number: $value" } }
+}
+
+priv fn line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn print_devices(devices: Vec<DeviceInfo>, long: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for d in devices {
+        let out = "${d.identifier}\t${d.state}"
+        if long {
+            if !d.usb.is_empty() { out.push(" usb:${d.usb}") }
+            if !d.product.is_empty() { out.push(" product:${d.product}") }
+            if !d.model.is_empty() { out.push(" model:${d.model}") }
+            if !d.device.is_empty() { out.push(" device:${d.device}") }
+            if d.transport_id is .Some(id) { out.push(" transport_id:$id") }
+        }
+        line(out)?
+    }
+}
+
+priv fn host_command(server: Server, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Process } fails { Error, std.sys.IoError, std.sys.Nonzero } {
+    let cmd = argument(args, 0, "host command")?
+    match cmd {
+        "start" => Server.start(if args.len() > 1 { args[1].clone() } else { "adb" })?,
+        "version" => line("Android Debug Bridge version 1.0.${server.version()?}")?,
+        "kill" => server.kill()?,
+        "devices" => {
+            let long = args.contains("-l") || args.contains("--long")
+            line("List of devices attached")?
+            print_devices(server.devices(long)?, long)?
+        },
+        "track-devices" => server.track { snapshot => print_devices(snapshot, false)? }?,
+        "connect" => line(server.connect_device(argument(args, 1, "device address")?)?)?,
+        "disconnect" => line(server.disconnect_device(argument(args, 1, "device address")?)?)?,
+        "pair" => line(server.pair(argument(args, 1, "device address")?, argument(args, 2, "pairing code")?)?)?,
+        "reconnect-offline" => line(server.reconnect_offline()?)?,
+        "wait-for-device" => {
+            let transport = if args.len() > 1 { argument(args, 2, "transport")? } else { "any" }
+            if transport != "any" && transport != "usb" && transport != "local" { fail .Invalid { message: "invalid wait transport" } }
+            server.wait_for(transport, "device")?
+        },
+        "mdns" => match argument(args, 1, "mDNS command")? {
+            "check" => line(server.text("host:mdns:check")?)?,
+            "services" => for item in server.mdns_services()? { line("${item.name}\t${item.kind}\t${item.address}")? },
+            _ => fail .Invalid { message: "expected mdns check or services" }
+        },
+        "server-status" => line(std.text.show(server.status()?))?,
+        _ => fail .Invalid { message: "unknown host command: $cmd" }
+    }
+    0
+}
+
+priv fn output_shell(result: ShellResult) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(result.stdout)?
+    std.sys.Stdio.write_err_bytes(result.stderr)?
+    result.status ?? 0
+}
+
+priv fn stream_output(mut fd: Stream, path: Option<str>) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(MAX_CHUNK)
+    if path is .Some(file) {
+        let target = std.sys.Fs.open(file, .Truncate)?
+        defer std.sys.Fs.close_quiet(move target)
+        while fd.recv_upto(mut chunk, MAX_CHUNK)? > 0 {
+            std.sys.Fs.write_all(target, chunk)?
+            chunk.clear()
+        }
+    } else {
+        while fd.recv_upto(mut chunk, MAX_CHUNK)? > 0 {
+            std.sys.Stdio.write_out(chunk)?
+            chunk.clear()
+        }
+    }
+}
+
+priv fn local_command(d: Device, args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Tty } fails { Error, std.sys.IoError } {
+    let cmd = argument(args, 0, "device command")?
+    match cmd {
+        "shell" => {
+            if args.len() == 1 { return d.interactive_shell()? }
+            return output_shell(d.shell(std.text.join(args.slice(1, args.len()), " "))?)?
+        },
+        "shell-result" => {
+            output_shell_json(d.shell(argument(args, 1, "shell command")?)?)?
+        },
+        "exec" => {
+            let input = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut input)? > 0 {}
+            let result = d.exec(std.text.join(args.slice(1, args.len()), " "), input)?
+            std.sys.Stdio.write_out(result)?
+        },
+        "push" => d.push_file(argument(args, 1, "local file")?, argument(args, 2, "remote path")?)?,
+        "pull" => d.pull_file(argument(args, 1, "remote path")?, argument(args, 2, "local file")?)?,
+        "stat" => line(std.text.show(d.stat(argument(args, 1, "remote path")?)?))?,
+        "stat-extended" => return output_shell(d.shell("stat ${shell_quote(argument(args, 1, "remote path")?)}")?)?,
+        "list" => for entry in d.list(argument(args, 1, "remote path")?)? { line("${entry.kind()}: ${entry.name} (${entry.stat.size} bytes)")? },
+        "run" => return output_shell(d.shell(activity_command(args)?)?)?,
+        "reboot" => {
+            let target = if args.len() > 1 { args[1].clone() } else { "" }
+            d.reboot(if target == "system" { "" } else { target })?
+        },
+        "install" | "uninstall" => {
+            let user: Option<str> = .None
+            let i: u64 = 1
+            if args.len() > 1 && (args[1] == "-u" || args[1] == "--user") {
+                user = .Some(argument(args, 2, "user id")?)
+                i = 3
+            }
+            let operand = argument(args, i, "APK or package")?
+            if cmd == "install" { d.install(operand, user)? } else { d.uninstall(operand, user)? }
+            line("Success")?
+        },
+        "framebuffer" => {
+            let path = argument(args, 1, "output PNG")?
+            let frame = d.framebuffer()?
+            let png = frame.png()?
+            std.sys.Fs.write_atomic(path, png)?
+        },
+        "host-features" => for feature in d.features()? { line(feature)? },
+        "root" => line(d.root()?)?,
+        "unroot" => line(d.unroot()?)?,
+        "remount" => line(d.remount()?)?,
+        "enable-verity" => line(d.verity(true)?)?,
+        "disable-verity" => line(d.verity(false)?)?,
+        "tcpip" => {
+            let port = number(argument(args, 1, "port")?)?
+            if port == 0 || port > 65535 { fail .Invalid { message: "invalid port" } }
+            line(d.tcpip(port.to_u16())?)?
+        },
+        "usb" => line(d.usb()?)?,
+        "reconnect" => line(d.reconnect()?)?,
+        "logcat" => {
+            let fd = d.open("shell:logcat")?
+            defer fd.close()
+            stream_output(mut fd, args.get_cloned(1))?
+        },
+        "forward" => match argument(args, 1, "forward operation")? {
+            "add" => line(d.forward(argument(args, 2, "local endpoint")?, argument(args, 3, "remote endpoint")?)?)?,
+            "remove" => d.forward_remove(argument(args, 2, "local endpoint")?)?,
+            "remove-all" => d.forward_remove_all()?,
+            _ => fail .Invalid { message: "unknown forward operation" }
+        },
+        "reverse" => match argument(args, 1, "reverse operation")? {
+            "add" => d.reverse(argument(args, 2, "remote endpoint")?, argument(args, 3, "local endpoint")?)?,
+            "remove" => d.reverse_remove(argument(args, 2, "remote endpoint")?)?,
+            "remove-all" => d.reverse_remove_all()?,
+            _ => fail .Invalid { message: "unknown reverse operation" }
+        },
+        _ => fail .Invalid { message: "unknown device command: $cmd" }
+    }
+    0
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Poll, std.sys.Tty, std.sys.Clock, NativeTransport } fails { Error, std.sys.IoError, std.sys.Nonzero } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        line(HELP)?
+        return 0
+    }
+    if args[0] == "--version" { line("adb_cli 0.1.0 (Blood)")?; return 0 }
+    let first = if args[0] == "--debug" { 1u64 } else { 0u64 }
+    let mode = argument(args, first, "command group")?
+    if mode == "mdns" {
+        let timeout = if args.len() > first + 1 { number(argument(args, first + 1, "mDNS timeout in milliseconds")?)? } else { 3000u64 }
+        for device in discover_mdns(timeout)? { line("${device.fullname} ${std.text.join(device.addresses, ",")}:${device.port}")? }
+        return 0
+    }
+    if mode == "usb" { return usb_command(args.slice(first + 1, args.len()))? }
+    if mode == "emu" { return emulator_command(args.slice(first + 1, args.len()))? }
+    if mode == "tcp" { return tcp_command(args.slice(first + 1, args.len()))? }
+    if mode != "host" && mode != "local" { fail .Unsupported { message: "command group $mode is not yet implemented" } }
+    let server = Server.local()
+    let selector: Selector = .Any
+    let i = first + 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" { line(HELP)?; return 0 }
+        match flag {
+            "-a" | "--address" => server = Server.at(parse_address(argument(args, i + 1, "server address")?)?),
+            "-s" | "--serial" => {
+                if !(selector is .Any) { fail .Invalid { message: "choose either serial or transport ID" } }
+                selector = .Serial(argument(args, i + 1, "serial")?)
+            },
+            "-t" | "--transport-id" => {
+                if !(selector is .Any) { fail .Invalid { message: "choose either serial or transport ID" } }
+                let id = number(argument(args, i + 1, "transport id")?)?
+                if id > 4294967295 { fail .Invalid { message: "transport ID out of range" } }
+                selector = .TransportId(id.to_u32())
+            },
+            _ => break
+        }
+        i += 2
+    }
+    let rest = args.slice(i, args.len())
+    if mode == "host" { host_command(server, rest)? } else { local_command(Device { server, selector }, rest)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, NativeTransport } {
+        try { run_cli(std.os.args())? } catch {
+            Error.Protocol(message) | Error.Remote(message) | Error.Invalid(message) | Error.Unsupported(message) => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("ADB I/O failed: $kind $path"); 1 }
+            std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("ADB server start failed"); 1 }
+        }
+    }
+}
+
+priv fn tcp_command(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Tty, NativeTransport } fails { Error, std.sys.IoError } {
+    let address = parse_address(argument(args, 0, "device address")?)?
+    let key: Option<str> = match std.sys.Env.var("HOME") { .Some(home) => .Some("$home/.android/adbkey"), .None => .None }
+    let i: u64 = 1
+    if args.get_view(i) is .Some(flag) && (flag == "-k" || flag == "--private-key") {
+        key = .Some(argument(args, i + 1, "private key path")?)
+        i += 2
+    }
+    let d = DirectDevice.tcp(address, key)
+    direct_command(d, args.slice(i, args.len()))?
+}
+
+priv fn direct_command(d: DirectDevice, rest: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Env, NativeTransport } fails { Error, std.sys.IoError } {
+    let cmd = argument(rest, 0, "device command")?
+    match cmd {
+        "shell-result" => {
+            output_shell_json(d.shell(argument(rest, 1, "shell command")?)?)?
+        },
+        "shell-many" => {
+            let commands = rest.slice(1, rest.len())
+            if commands.is_empty() { fail .Invalid { message: "shell-many expects one or more commands" } }
+            for result in d.shell_many(commands)? { std.sys.Stdio.write_out(result)? }
+        },
+        "shell" => {
+            if rest.len() < 2 { return d.interactive_shell()? }
+            return output_shell(d.shell(std.text.join(rest.slice(1, rest.len()), " "))?)?
+        },
+        "push" => d.push_file(argument(rest, 1, "local file")?, argument(rest, 2, "remote path")?)?,
+        "pull" => d.pull_file(argument(rest, 1, "remote path")?, argument(rest, 2, "local file")?)?,
+        "stat" => line(std.text.show(d.stat(argument(rest, 1, "remote path")?)?))?,
+        "stat-extended" => return output_shell(d.shell("stat ${shell_quote(argument(rest, 1, "remote path")?)}")?)?,
+        "run" => return output_shell(d.shell(activity_command(rest)?)?)?,
+        "list" => for entry in d.list(argument(rest, 1, "remote path")?)? { line("${entry.kind()}: ${entry.name} (${entry.stat.size} bytes)")? },
+        "host-features" => for feature in d.features()? { line(feature)? },
+        "root" => line(d.service_text("root:")?)?,
+        "unroot" => line(d.service_text("unroot:")?)?,
+        "remount" => line(d.service_text("remount:")?)?,
+        "enable-verity" => line(d.service_text("enable-verity:")?)?,
+        "disable-verity" => line(d.service_text("disable-verity:")?)?,
+        "reboot" => {
+            let target = if rest.len() > 1 { rest[1].clone() } else { "" }
+            let stream = d.open(if target == "system" { "reboot:" } else { "reboot:$target" })?
+            stream.close()
+        },
+        "framebuffer" => {
+            let data = d.framebuffer()?.png()?
+            std.sys.Fs.write_atomic(argument(rest, 1, "output PNG")?, data)?
+        },
+        "install" | "uninstall" => {
+            let user: Option<str> = .None
+            let at: u64 = 1
+            if rest.len() > 1 && (rest[1] == "-u" || rest[1] == "--user") {
+                user = .Some(argument(rest, 2, "user id")?)
+                at = 3
+            }
+            let operand = argument(rest, at, "APK or package")?
+            if cmd == "install" { d.install(operand, user)? } else { d.uninstall(operand, user)? }
+            line("Success")?
+        },
+        "logcat" => {
+            let stream = d.open("shell:logcat")?
+            defer stream.close()
+            stream_output(mut stream, rest.get_cloned(1))?
+        },
+        "forward" => match argument(rest, 1, "forward operation")? {
+            "add" => d.forward(argument(rest, 2, "local endpoint")?, argument(rest, 3, "remote endpoint")?) { port => line("tcp:$port")? }?,
+            _ => fail .Unsupported { message: "direct forward listeners end when the owning process exits" }
+        },
+        "reverse" => match argument(rest, 1, "reverse operation")? {
+            "add" => d.reverse(argument(rest, 2, "remote endpoint")?, argument(rest, 3, "local endpoint")?)?,
+            "remove" => d.reverse_remove(argument(rest, 2, "remote endpoint")?)?,
+            "remove-all" => d.reverse_remove_all()?,
+            _ => fail .Invalid { message: "unknown reverse operation" }
+        },
+        _ => fail .Unsupported { message: "direct device command $cmd is not implemented" }
+    }
+    0
+}
+
+priv fn emulator_command(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let flag = argument(args, 0, "-s SERIAL")?
+    if flag != "-s" && flag != "--serial" { fail .Invalid { message: "emu requires -s SERIAL" } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let emulator = Emulator.new(argument(args, 1, "emulator serial")?, "$home/.emulator_console_auth_token")?
+    let cmd = argument(args, 2, "emulator command")?
+    let result = match cmd {
+        "rotate" => emulator.rotate()?,
+        "sms" => emulator.sms(argument(args, 3, "phone number")?, argument(args, 4, "message")?)?,
+        "avd-discovery-path" => emulator.discovery_path()?,
+        "avd-grpc-port" => emulator.grpc_port()?,
+        "raw" => emulator.command(std.text.join(args.slice(3, args.len()), " "))?,
+        _ => fail .Invalid { message: "unknown emulator command: $cmd" }
+    }
+    std.sys.Stdio.write_out(result)?
+    0
+}
+
+priv fn usb_command(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Tty, NativeTransport } fails { Error, std.sys.IoError } {
+    let vendor: Option<u16> = .None
+    let product: Option<u16> = .None
+    let key: Option<str> = match std.sys.Env.var("HOME") { .Some(home) => .Some("$home/.android/adbkey"), .None => .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        match flag {
+            "-l" | "--list" => {
+                for device in usb_devices()? {
+                    let text = std.bytes.Bytes.new()
+                    text.push_hex(device.vendor.to_u64(), 4, .Lower)
+                    text.push_byte(':')
+                    text.push_hex(device.product.to_u64(), 4, .Lower)
+                    line(std.text.from_utf8_lossy(text))?
+                }
+                return 0
+            },
+            "-v" | "--vendor-id" => vendor = .Some(usb_id(argument(args, i + 1, "USB vendor id")?)?),
+            "-p" | "--product-id" => product = .Some(usb_id(argument(args, i + 1, "USB product id")?)?),
+            "-k" | "--private-key" => key = .Some(argument(args, i + 1, "private key path")?),
+            _ => break
+        }
+        i += 2
+    }
+    direct_command(DirectDevice.usb(vendor, product, key), args.slice(i, args.len()))?
+}
+
+priv fn usb_id(value: str) -> u16 fails { Error } {
+    let n = std.num.parse_u64_radix(value, 16) catch { std.Malformed { .. } | std.Overflow => fail .Invalid { message: "invalid hexadecimal USB identifier" } }
+    if n > 65535 { fail .Invalid { message: "USB identifier out of range" } }
+    n.to_u16()
+}
+
+@derive(std.Json)
+priv struct ShellJson {
+    stdout: str
+    stderr: str
+    merged: str
+    status: Option<u8>
+}
+
+priv fn output_shell_json(result: ShellResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let joined = if result.merged.is_empty() { result.stdout.view_of() } else { result.merged.view_of() }
+    line(std.json.encode(ShellJson {
+        stdout: std.enc.base64_str(result.stdout, .Standard),
+        stderr: std.enc.base64_str(result.stderr, .Standard),
+        merged: std.enc.base64_str(joined, .Standard),
+        status: result.status
+    }))?
+}
+
+priv fn activity_command(args: Vec<str>) -> str fails { Error } {
+    let pkg = ""
+    let activity = ""
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "-p" | "--package" => pkg = argument(args, i + 1, "package")?
+            "-a" | "--activity" => activity = argument(args, i + 1, "activity")?
+            _ => fail .Invalid { message: "unknown run option: ${args[i]}" }
+        }
+        i += 2
+    }
+    if pkg.is_empty() || activity.is_empty() { fail .Invalid { message: "run requires package and activity" } }
+    "am start -n ${shell_quote("$pkg/$activity")}"
+}
