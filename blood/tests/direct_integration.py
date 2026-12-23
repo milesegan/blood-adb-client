@@ -248,7 +248,11 @@ def stalled_tls_close(certificate, key):
                 assert not select.select([owner], [], [], 5.2)[0], "open TLS transfer timed out"
                 owner.shutdown(socket.SHUT_WR)
                 owner.settimeout(7)
-                assert owner.recv(1) == b"", "bridge did not acknowledge owner shutdown"
+                try:
+                    assert owner.recv(1) == b"", "bridge did not acknowledge owner shutdown"
+                except ConnectionResetError:
+                    # Linux resets an AF_UNIX socket closed with unread input.
+                    pass
         finally:
             stop.set()
             thread.join(3)
